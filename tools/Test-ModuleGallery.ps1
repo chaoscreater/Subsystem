@@ -79,6 +79,19 @@ try {
     $names = @(Get-ChildItem -LiteralPath $out -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($out, $_.FullName).Replace('\', '/') } | Sort-Object)
     Assert-Case 'packaging files left out, backslashes and escapes decoded' ($names -join ',') 'en-US/Sample-help.xml,lib+x/a.txt,Sample.psd1'
 
+    # Libraries the app already has. On a PC every runtime library is a file,
+    # so a module's copy of one stays where it is; a native library is ignored.
+    $sampleModule = Join-Path $work 'provided'
+    [void][IO.Directory]::CreateDirectory((Join-Path $sampleModule 'lib'))
+    Copy-Item -LiteralPath ([Reflection.Assembly]::Load('System.Text.Json').Location) -Destination (Join-Path $sampleModule 'System.Text.Json.dll')
+    Copy-Item -LiteralPath ([Reflection.Assembly]::Load('System.Text.Json').Location) -Destination (Join-Path $sampleModule 'lib/System.Text.Json.dll')
+    [IO.File]::WriteAllBytes((Join-Path $sampleModule 'native.dll'), [byte[]](1..64))
+    Set-Content -LiteralPath (Join-Path $sampleModule 'Sample.psd1') -Value "@{ ModuleVersion = '1.0'; RequiredAssemblies = 'lib\System.Text.Json.dll', 'native.dll'; NestedModules = @(@{ ModuleName = 'lib/System.Text.Json.dll'; ModuleVersion = '1.0' }) }"
+    Assert-Case 'manifest list read as data' ((& $gallery { param($m) @(Read-ManifestValue $m 'RequiredAssemblies') } (Join-Path $sampleModule 'Sample.psd1')) -join ',') 'lib\System.Text.Json.dll,native.dll'
+    Assert-Case 'manifest version read as data' (& $gallery { param($m) Read-ManifestVersion $m } (Join-Path $sampleModule 'Sample.psd1')) '1.0'
+    $aside = @(& $gallery { param($d) Get-AppProvidedAssembly -ModuleFolder $d -Manifest (Join-Path $d 'Sample.psd1') } $sampleModule)
+    Assert-Case 'runtime library files stay on a PC' $aside.Count 0
+
     foreach ($evil in '../evil.txt', 'a/../../evil.txt', '/etc/evil.txt') {
         $evilPath = Join-Path $work 'evil.nupkg'
         Remove-Item -LiteralPath $evilPath -ErrorAction Ignore
@@ -143,6 +156,9 @@ try {
             Install-Module Az.Resources -AcceptLicense
             $az = @(Get-InstalledModule Az.*)
             Assert-Case 'Az.Resources brings Az.Accounts' (($az.Name | Sort-Object) -join ',') 'Az.Accounts,Az.Resources'
+            $accounts = $az | Where-Object Name -eq 'Az.Accounts'
+            Assert-Case 'nothing set aside on a PC' @($accounts.AppProvidedAssemblies).Count 0
+            Assert-Case 'Az.Accounts keeps its ApplicationInsights on a PC' (Test-Path (Join-Path $accounts.InstalledLocation 'Microsoft.ApplicationInsights.dll')) $true
             $job = Start-Job { param($p) $env:PSModulePath = $p; Import-Module Az.Accounts -ErrorAction Stop; (Get-Command -Module Az.Accounts).Count } -ArgumentList $env:PSModulePath
             $count = $job | Receive-Job -Wait -AutoRemoveJob -ErrorAction SilentlyContinue
             Assert-Case 'Az.Accounts imports on this PC' ([int]$count -gt 20) $true

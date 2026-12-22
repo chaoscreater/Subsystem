@@ -14,7 +14,8 @@ function Test-Step([string] $Name, [scriptblock] $Body) {
     }
     catch {
         $script:probeFailures++
-        Out-Probe ("FAIL {0} ({1:N1} s): {2}" -f $Name, $started.Elapsed.TotalSeconds, $_.Exception.GetBaseException().Message)
+        $message = if ($_.Exception -is [Management.Automation.RuntimeException] -and $_.Exception.WasThrownFromThrowStatement) { $_.Exception.Message } else { $_.Exception.GetBaseException().Message }
+        Out-Probe ("FAIL {0} ({1:N1} s): {2}" -f $Name, $started.Elapsed.TotalSeconds, $message)
     }
 }
 
@@ -70,15 +71,65 @@ Test-Step 'Install Az.Accounts' {
     Install-Module Az.Accounts -AcceptLicense -Force -ErrorAction Stop | Out-Null
     (Get-InstalledModule Az.Accounts -ErrorAction Stop).Version
 }
-# Whether Az.Accounts loads depends on the .NET libraries the APK ships, not on
-# the installer, so its outcome is reported rather than counted.
-try {
-    Import-Module Az.Accounts -ErrorAction Stop
-    Out-Probe "INFO Az.Accounts imports: $(@(Get-Command -Module Az.Accounts).Count) commands"
-    try { $null = Get-AzContext -ErrorAction Stop; Out-Probe 'INFO Get-AzContext ran' }
-    catch { Out-Probe "INFO Get-AzContext failed: $($_.Exception.GetBaseException().Message)" }
+Test-Step "Az.Accounts uses the app's ApplicationInsights" {
+    $accounts = Get-InstalledModule Az.Accounts -ErrorAction Stop
+    $aside = @($accounts.AppProvidedAssemblies | Where-Object Name -eq 'Microsoft.ApplicationInsights')
+    if (-not $aside) { throw "not set aside; recorded: $(@($accounts.AppProvidedAssemblies.Name) -join ', ')" }
+    if (Test-Path (Join-Path $accounts.InstalledLocation 'Microsoft.ApplicationInsights.dll')) { throw 'module copy still in place' }
+    "module $($aside[0].ModuleVersion), app $($aside[0].AppVersion); set aside: $(@($accounts.AppProvidedAssemblies.Name) -join ', ')"
 }
-catch { Out-Probe "INFO Az.Accounts does not import: $($_.Exception.GetBaseException().Message)" }
+function Get-ProbeErrorText($ErrorRecord) {
+    # The whole exception chain, with the assembly a load failure names and any
+    # type-load failures under it, on one line.
+    $parts = [Collections.Generic.List[string]]::new()
+    for ($e = $ErrorRecord.Exception; $e; $e = $e.InnerException) {
+        $text = "$($e.GetType().Name): $($e.Message)"
+        if ($e -is [IO.FileNotFoundException] -or $e -is [IO.FileLoadException]) { $text += " [file $($e.FileName)]" }
+        if ($e -is [Reflection.ReflectionTypeLoadException]) { $text += ' [loader: ' + ((@($e.LoaderExceptions | Where-Object { $_ } | ForEach-Object Message) | Select-Object -Unique) -join ' | ') + ']' }
+        $parts.Add($text)
+    }
+    ($parts -join ' <- ') -replace '\s+', ' '
+}
+function Test-AzStep([string] $Name, [scriptblock] $Body) {
+    Test-Step $Name { try { & $Body } catch { throw (Get-ProbeErrorText $_) } }
+}
+Test-AzStep 'Import Az.Accounts' {
+    Import-Module Az.Accounts -ErrorAction Stop
+    "$(@(Get-Command -Module Az.Accounts).Count) commands"
+}
+Test-AzStep 'Get-AzEnvironment' {
+    $names = @(Get-AzEnvironment -ErrorAction Stop | ForEach-Object Name)
+    if ($names -notcontains 'AzureCloud') { throw "no AzureCloud in '$($names -join ', ')'" }
+    $names -join ', '
+}
+Test-AzStep 'Get-AzContext before sign-in' {
+    $context = Get-AzContext -ErrorAction Stop
+    if ($context) { throw "unexpected context $($context.Name)" }
+    'none'
+}
+# A made-up service principal against a made-up tenant: Microsoft Entra ID
+# answers with an AADSTS error, which proves the whole sign-in path (MSAL,
+# Azure.Identity, HTTPS, the token request) runs on the device.
+Test-AzStep 'Sign-in reaches Microsoft Entra ID' {
+    $secret = ConvertTo-SecureString 'not-a-real-secret' -AsPlainText -Force
+    $credential = [pscredential]::new('00000000-0000-0000-0000-00000000c1a0', $secret)
+    try {
+        Connect-AzAccount -ServicePrincipal -Credential $credential -Tenant '00000000-0000-0000-0000-00000000c1a1' -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+        throw 'signed in with a made-up credential'
+    }
+    catch {
+        $text = Get-ProbeErrorText $_
+        if ($text -notmatch 'AADSTS\d+') { throw $text }
+        "rejected as expected: $($Matches[0])"
+    }
+}
+Test-AzStep 'Connect with an access token' {
+    Connect-AzAccount -AccessToken 'probe-token' -AccountId 'probe@example.com' -Tenant '00000000-0000-0000-0000-00000000c1a1' -SkipContextPopulation -SkipValidation -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+    $context = Get-AzContext -ErrorAction Stop
+    if ($context.Account.Id -ne 'probe@example.com') { throw "context account '$($context.Account.Id)'" }
+    Disconnect-AzAccount -ErrorAction SilentlyContinue | Out-Null
+    'context saved and read back'
+}
 Test-Step 'Uninstall-Module' {
     Uninstall-Module PSWriteColor -ErrorAction Stop
     if (Get-InstalledModule PSWriteColor -ErrorAction SilentlyContinue) { throw 'still installed' }

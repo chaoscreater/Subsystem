@@ -14,6 +14,19 @@
 #  - Packages are staged and moved into place in one step, so an interrupted
 #    install never leaves a half-written module where PowerShell looks.
 #  - Modules go to the user's own module folder; nothing outside it changes.
+#
+# Libraries the app already has:
+#  - A module may bring its own copy of a library the app ships built in, such
+#    as Az.Accounts with Microsoft.ApplicationInsights. PowerShell loads a
+#    module's libraries by file path. On a PC, .NET answers that with its own
+#    copy when that is the same or a newer version. This app serves its
+#    libraries from the APK's assembly store instead of files, and there .NET
+#    refuses the module's copy ("A different copy of assembly ... is already
+#    loaded"), so the module does not import.
+#  - The installer therefore moves such a copy into the module's
+#    '.app-provided' folder and records it. PowerShell then finds no file and
+#    loads the app's copy by name: the same library a PC would have used.
+#    Only libraries served from the store count, so on a PC nothing moves.
 Set-StrictMode -Version Latest
 
 # On Android these come from the APK's assembly store by name; nothing else
@@ -26,6 +39,7 @@ foreach ($assembly in 'System.Net.Http', 'System.IO.Compression', 'System.IO.Com
 $script:GalleryRoot = 'https://www.powershellgallery.com/api/v2'
 $script:Repository = 'PSGallery'
 $script:RecordName = 'PSGalleryInstall.json'
+$script:AsideFolder = '.app-provided'
 $script:MaxFeedBytes = 64MB
 $script:MaxPackageBytes = 1GB
 $script:MaxExpandedBytes = 4GB
@@ -407,6 +421,7 @@ function Get-InstalledRecord {
                 InstalledLocation = $versionDir.FullName
                 Dependencies    = @($record.Dependencies)
                 PackageSha512   = [string]$record.PackageSha512
+                AppProvidedAssemblies = @(if ($record.PSObject.Properties['AppProvidedAssemblies']) { $record.AppProvidedAssemblies })
                 ParsedVersion   = ConvertTo-GalleryVersion ([string]$record.Version)
             }
             Set-DefaultDisplay $object 'Version', 'Name', 'Repository', 'Description'
@@ -509,19 +524,66 @@ function Expand-GalleryPackage {
     finally { $archive.Dispose() }
 }
 
-function Read-ManifestVersion([string] $Path) {
-    # The manifest's ModuleVersion, read as data: the file is parsed, never run.
+function Read-ManifestValue([string] $Path, [string] $Key) {
+    # One top-level manifest value, read as data: the file is parsed, never run,
+    # and a value that is not a constant reads as nothing.
     $tokens = $null; $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
     if ($errors) { return $null }
     $table = $ast.Find({ param($n) $n -is [Management.Automation.Language.HashtableAst] }, $false)
     if (-not $table) { return $null }
     foreach ($pair in $table.KeyValuePairs) {
-        if ($pair.Item1 -is [Management.Automation.Language.StringConstantExpressionAst] -and $pair.Item1.Value -eq 'ModuleVersion') {
-            try { return [string]$pair.Item2.SafeGetValue() } catch { return $null }
+        if ($pair.Item1 -is [Management.Automation.Language.StringConstantExpressionAst] -and $pair.Item1.Value -eq $Key) {
+            try { return $pair.Item2.SafeGetValue() } catch { return $null }
         }
     }
     $null
+}
+
+function Read-ManifestVersion([string] $Path) { [string](Read-ManifestValue $Path 'ModuleVersion') }
+
+function Get-PublicKeyTokenText([Reflection.AssemblyName] $Name) {
+    $token = $Name.GetPublicKeyToken()
+    if ($token) { [BitConverter]::ToString($token) } else { '' }
+}
+
+function Get-AppProvidedAssembly {
+    # The module libraries PowerShell would load by path (those at the module's
+    # root and those its manifest names) that the app already serves from its
+    # assembly store, signed by the same key, in the same or a newer version.
+    # A library counts only when the copy the runtime hands back by name is not
+    # a file on disk, which is never the case on a PC.
+    param([Parameter(Mandatory)][string] $ModuleFolder, [string] $Manifest)
+    $candidates = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($file in [IO.Directory]::GetFiles($ModuleFolder, '*.dll')) { [void]$candidates.Add([IO.Path]::GetFullPath($file)) }
+    if ($Manifest -and [IO.File]::Exists($Manifest)) {
+        foreach ($key in 'RootModule', 'ModuleToProcess', 'RequiredAssemblies', 'NestedModules') {
+            foreach ($entry in @(Read-ManifestValue $Manifest $key)) {
+                $name = if ($entry -is [Collections.IDictionary]) { $entry['ModuleName'] } else { $entry }
+                if ($name -isnot [string] -or -not $name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $path = [IO.Path]::GetFullPath([IO.Path]::Combine($ModuleFolder, $name.Replace('\', '/')))
+                if ((Test-PathInside $path $ModuleFolder) -and [IO.File]::Exists($path)) { [void]$candidates.Add($path) }
+            }
+        }
+    }
+    foreach ($path in $candidates) {
+        # A native library, or anything else that is not .NET, has no assembly name.
+        try { $wanted = [Reflection.AssemblyName]::GetAssemblyName($path) } catch { continue }
+        if ($null -eq $wanted.Version) { continue }
+        try { $present = [Reflection.Assembly]::Load([Reflection.AssemblyName]::new($wanted.Name)) } catch { continue }
+        if ($present.IsDynamic) { continue }
+        $location = $present.Location
+        if ([IO.Path]::IsPathRooted($location) -and [IO.File]::Exists($location)) { continue }
+        $have = $present.GetName()
+        if ($have.Version -lt $wanted.Version) { continue }
+        if ((Get-PublicKeyTokenText $have) -ne (Get-PublicKeyTokenText $wanted)) { continue }
+        [pscustomobject]@{
+            File          = [IO.Path]::GetRelativePath($ModuleFolder, $path).Replace('\', '/')
+            Name          = $wanted.Name
+            ModuleVersion = [string]$wanted.Version
+            AppVersion    = [string]$have.Version
+        }
+    }
 }
 
 function Install-OneGalleryPackage {
@@ -551,6 +613,15 @@ function Install-OneGalleryPackage {
                 $destination = [IO.Path]::Combine($moduleDir, $folder)
             }
         }
+        # Libraries the app already has, moved aside so PowerShell loads the
+        # app's copy (see the note at the top of this file).
+        $provided = @(Get-AppProvidedAssembly -ModuleFolder $expanded -Manifest $manifest)
+        foreach ($item in $provided) {
+            $target = [IO.Path]::Combine($expanded, $script:AsideFolder, $item.File)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            [IO.File]::Move([IO.Path]::Combine($expanded, $item.File), $target)
+            Write-Host "  Using the app's built-in $($item.Name) $($item.AppVersion) instead of the module's copy ($($item.ModuleVersion))."
+        }
         $record = [ordered]@{
             Name          = $Package.Name
             Version       = $Package.Version
@@ -561,6 +632,7 @@ function Install-OneGalleryPackage {
             Source        = $Package.PackageUri
             PackageSha512 = $sha512
             Dependencies  = @($Package.Dependencies | ForEach-Object { [ordered]@{ Name = $_.Name; Range = $_.Range } })
+            AppProvidedAssemblies = @($provided | ForEach-Object { [ordered]@{ File = $_.File; Name = $_.Name; ModuleVersion = $_.ModuleVersion; AppVersion = $_.AppVersion } })
         }
         [IO.File]::WriteAllText([IO.Path]::Combine($expanded, $script:RecordName), ($record | ConvertTo-Json -Depth 4))
         [void][IO.Directory]::CreateDirectory($moduleDir)
