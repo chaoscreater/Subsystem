@@ -90,10 +90,12 @@ function Get-ProbeErrorText($ErrorRecord) {
     }
     ($parts -join ' <- ') -replace '\s+', ' '
 }
-function Test-AzStep([string] $Name, [scriptblock] $Body) {
-    # 'begin' marks where the probe was if the app dies during the step.
+function Test-AzStep([string] $Name, [scriptblock] $AzBody) {
+    # 'begin' marks where the probe was if the app dies during the step. The
+    # step's own variable is not called $Body: Test-Step's $Body would hide it
+    # and the wrapper would call itself.
     Out-Probe "INFO begin $Name"
-    Test-Step $Name { try { & $Body } catch { throw (Get-ProbeErrorText $_) } }
+    Test-Step $Name { try { & $AzBody } catch { throw (Get-ProbeErrorText $_) } }
 }
 
 # Exceptions on any thread go to module-probe-exceptions.log through handlers
