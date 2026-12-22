@@ -16,6 +16,13 @@
 #  - Modules go to the user's own module folder; nothing outside it changes.
 Set-StrictMode -Version Latest
 
+# On Android these come from the APK's assembly store by name; nothing else
+# loads them before first use, and PowerShell resolves type names only in
+# assemblies already loaded.
+foreach ($assembly in 'System.Net.Http', 'System.IO.Compression', 'System.IO.Compression.ZipFile', 'System.Security.Cryptography') {
+    [void][Reflection.Assembly]::Load($assembly)
+}
+
 $script:GalleryRoot = 'https://www.powershellgallery.com/api/v2'
 $script:Repository = 'PSGallery'
 $script:RecordName = 'PSGalleryInstall.json'
@@ -235,7 +242,8 @@ function Get-FeedNamespaces([xml] $Document) {
     $ns.AddNamespace('a', 'http://www.w3.org/2005/Atom')
     $ns.AddNamespace('d', 'http://schemas.microsoft.com/ado/2007/08/dataservices')
     $ns.AddNamespace('m', 'http://schemas.microsoft.com/ado/2007/08/dataservices/metadata')
-    $ns
+    # The manager is enumerable; the comma keeps PowerShell from unrolling it.
+    , $ns
 }
 
 function ConvertFrom-FeedEntry([Xml.XmlNode] $Entry, [Xml.XmlNamespaceManager] $Ns) {
@@ -304,8 +312,10 @@ function Read-GalleryFeed([string] $Uri, [string] $Name, [switch] $AllowNotFound
         $doc = [xml]::new()
         try { $doc.Load($reader) } finally { $reader.Dispose() }
         $ns = Get-FeedNamespaces $doc
-        $entries = if ($doc.DocumentElement.LocalName -eq 'entry') { @($doc.DocumentElement) }
-                   else { @($doc.DocumentElement.SelectNodes('a:entry', $ns)) }
+        # XML nodes are enumerable too; collect them explicitly.
+        $entries = [Collections.Generic.List[Xml.XmlNode]]::new()
+        if ($doc.DocumentElement.LocalName -eq 'entry') { $entries.Add($doc.DocumentElement) }
+        else { foreach ($node in $doc.DocumentElement.SelectNodes('a:entry', $ns)) { $entries.Add($node) } }
         foreach ($entry in $entries) {
             $item = ConvertFrom-FeedEntry $entry $ns
             if ($item -and (-not $Name -or [string]::Equals($item.Name, $Name, [StringComparison]::OrdinalIgnoreCase))) { $item }
@@ -450,7 +460,11 @@ function Save-GalleryPackage {
             throw "$($Package.Name) $($Package.Version): downloaded $total bytes, the gallery records $($Package.PackageSize)."
         }
         $actual = $hash.GetHashAndReset()
-        if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($actual, $expected)) {
+        # CryptographicOperations.FixedTimeEquals takes spans, which PowerShell
+        # cannot pass; compare every byte instead of stopping at the first.
+        $difference = 0
+        for ($i = 0; $i -lt 64; $i++) { $difference = $difference -bor ($actual[$i] -bxor $expected[$i]) }
+        if ($actual.Length -ne 64 -or $difference -ne 0) {
             throw "$($Package.Name) $($Package.Version): SHA-512 does not match the gallery's digest. Nothing was installed."
         }
         $ok = $true

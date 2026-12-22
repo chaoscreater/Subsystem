@@ -155,6 +155,7 @@ the established facts in [AGENTS.md](AGENTS.md).
 | Text editing: one core, cell and proportional layouts | [docs/editor.md](docs/editor.md) |
 | Start tiles, control surfaces, endpoint tiles and zones, navigation tree | [docs/views-and-tiles.md](docs/views-and-tiles.md) |
 | Commands as scripts on `PATH` | [docs/work-optional-scripts.md](docs/work-optional-scripts.md) |
+| Installing modules from the PowerShell Gallery (`Install-Module`) | [docs/modules.md](docs/modules.md) |
 | Processes, native bundles, the broker, updates outside a store | [docs/native-extensions.md](docs/native-extensions.md) |
 | Lowering PowerShell to IL, the IL stack check | [docs/lowering.md](docs/lowering.md) |
 | `[Math]` on the UCRT against bionic, judged exactly; a correctly rounded `Sin` | [docs/libm-lineup.md](docs/libm-lineup.md) |
