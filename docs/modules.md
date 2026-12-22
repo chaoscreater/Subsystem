@@ -41,6 +41,38 @@ other library.
   is already installed. `Uninstall-Module` refuses while another installed
   module still needs the one being removed (`-Force` overrides).
 
+## Libraries the app already has
+
+A module can bring its own copy of a library the app ships built in.
+Az.Accounts 5.5.5, for example, brings `Microsoft.ApplicationInsights` 2.18;
+the app has 2.23. PowerShell loads a module's libraries by file path. On a PC,
+.NET answers that with its own copy when that is the same or a newer version.
+This app serves its libraries from the APK's assembly store, not from files,
+and there .NET refuses the module's copy instead ("A different copy of
+assembly 'Microsoft.ApplicationInsights' is already loaded"), so the module
+does not import.
+
+`Install-Module` therefore checks each library at the module's root and each
+one its manifest names (`RootModule`, `NestedModules`, `RequiredAssemblies`).
+When the app serves a library of the same name, signed with the same key, in
+the same or a newer version, the module's copy moves into the module's
+`.app-provided` folder and the install record lists it under
+`AppProvidedAssemblies`. PowerShell then finds no file and loads the app's
+copy by name: the library a PC would have used. Only libraries served from
+the store count, so on a PC nothing moves. If a later app build stops
+shipping such a library, reinstall the module with `-Force`.
+
+## .NET facades in console builds
+
+Libraries built for .NET Standard or .NET Framework name .NET facades such as
+`mscorlib`, `System.Runtime.Extensions` and `System.Threading.Tasks.Extensions`.
+Facades hold no code; they forward types to the assemblies that now contain
+them. The minimal payload (`lib/minimal-assembly-order.txt`) leaves them out,
+so such a library could load but failed when it reached a missing name
+(Az.Accounts did, at sign-in). ConsoleHost builds add every facade the pinned
+runtime pack ships: 61 on .NET 11.0.0, about 1 MB of IL in the assembly
+store. Profile builds keep the minimal payload.
+
 ## Integrity
 
 - Only `https://www.powershellgallery.com` is contacted (the gallery
@@ -60,7 +92,7 @@ other library.
   where PowerShell looks. Feeds, packages and expanded size are bounded
   (64 MB, 1 GB, 4 GB).
 - Module manifests are read as data (parsed, never run) to find the version
-  folder.
+  folder and the libraries they name.
 - Not checked: Authenticode or catalog signatures inside packages, and NuGet
   repository signatures. PowerShellGet checks catalogs only on Windows.
 
@@ -73,9 +105,23 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
 - **Binary modules** (`.dll`) load from the module folder. Receipt:
   Microsoft.PowerShell.ThreadJob 2.2.0, whose `Start-ThreadJob` cmdlet
   resolves from `files/data/powershell/Modules/.../Microsoft.PowerShell.ThreadJob.dll`.
-  The APK ships a 98-library payload (`lib/minimal-assembly-order.txt`), not
-  the full .NET runtime, so a module that calls into a missing library fails
-  at import or first use with an error naming it.
+  The APK does not carry the whole .NET runtime, so a module that calls into
+  a runtime library the app leaves out fails at import or first use with an
+  error naming it.
+- **Az.Accounts loads and signs in.** `Install-Module Az.Accounts -AcceptLicense`
+  installs 5.5.5 and uses the app's `Microsoft.ApplicationInsights`.
+  `Import-Module Az.Accounts` gives 47 commands; `Get-AzEnvironment` and
+  `Get-AzContext` run. A made-up service principal reaches Microsoft Entra ID
+  and is refused with `AADSTS90002`, and a made-up access token reaches Azure
+  Resource Manager and is refused as invalid: sign-in (MSAL, Azure.Identity)
+  and the management API client both run. Not tested: a real account. On a
+  phone, sign in with `Connect-AzAccount -UseDeviceAuthentication`, which
+  prints a code to enter in a browser on any device.
+- **Az may not remember a sign-in.** `Get-AzContextAutosaveSetting` fails
+  with "Operation is not supported on this platform", so expect to sign in
+  again in each new console session until this is looked into.
+- Az asks for licence acceptance: without `-AcceptLicense`, `Install-Module`
+  names each licence and installs nothing.
 - **New runspaces lack the shipped cmdlets.** Commands that open another
   runspace (`Start-ThreadJob`, `ForEach-Object -Parallel`) get a session
   without the Management, Utility and Security cmdlets: the APK carries no
@@ -83,14 +129,6 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
   by assembly (`modules/ConsoleSession.psm1`). `Start-ThreadJob { 6 * 7 }`
   fails with "'Set-Location' is not recognized". This is host work, not
   installer work.
-- **Az does not load yet.** `Install-Module Az.Accounts -AcceptLicense`
-  installs 5.5.5, but `Import-Module Az.Accounts` fails: Az.Accounts loads
-  its own `Microsoft.ApplicationInsights` 2.18, and the app has already loaded
-  2.23 from its assembly store, so .NET refuses the second copy ("A different
-  copy of assembly 'Microsoft.ApplicationInsights' is already loaded"). Every
-  Az service module needs Az.Accounts. The same version imports on a PC
-  (`tools/Test-ModuleGallery.ps1`). Az asks for licence acceptance: without
-  `-AcceptLicense`, `Install-Module` names the licence and installs nothing.
 - Not supported: other repositories (`-Repository` accepts only PSGallery),
   `-Scope AllUsers`, `Install-Script`, `Save-Module`, credentials and
   proxies.
@@ -107,7 +145,11 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
   `PWSH_APP_SCRIPTS`, installs and imports a script module and a binary module
   (`Microsoft.PowerShell.ThreadJob`, checking its cmdlet comes from the module
   folder), reports what `Start-ThreadJob` does, installs Az.Accounts and
-  reports whether it imports, then uninstalls. Reported (INFO) lines describe
-  host limits and do not fail the probe.
+  checks that it uses the app's ApplicationInsights, loads its libraries one
+  by one (listing any names they need that the app lacks), imports it, runs
+  `Get-AzEnvironment` and `Get-AzContext`, and makes the two refused sign-in
+  attempts above, then uninstalls. Reported (INFO) lines describe host limits
+  and do not fail the probe. Exceptions from every thread go to
+  `module-probe-exceptions.log`, which survives the app dying.
 - `.github/workflows/test-modules.yml` runs both: the first on Linux, the
   second on an x86-64 Android emulator.

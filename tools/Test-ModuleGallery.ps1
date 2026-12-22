@@ -7,7 +7,8 @@ with PWSH_APP_SCRIPTS, and installs into a temporary module folder through
 PWSH_MODULE_ROOT, so nothing outside that folder changes. Every case runs; the
 exit code is the number of failed cases.
 
-Offline cases check version ordering, version ranges and the archive guard.
+Offline cases check version ordering, version ranges, the archive guard and
+that a PC never sets aside a module's copy of a runtime library.
 Online cases (skipped with -Offline) use the real PowerShell Gallery: search,
 install, import, dependency resolution, update, the dependency guard on
 uninstall, a tampered digest, -WhatIf, and Az.Accounts with Az.Resources.
