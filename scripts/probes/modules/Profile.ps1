@@ -48,14 +48,26 @@ Test-Step 'Install a binary module' {
     Install-Module Microsoft.PowerShell.ThreadJob -Force -ErrorAction Stop | Out-Null
     (Get-InstalledModule Microsoft.PowerShell.ThreadJob -ErrorAction Stop).Version
 }
-Test-Step 'Run a binary module command' {
+Test-Step 'Load a binary module from the module folder' {
     Import-Module Microsoft.PowerShell.ThreadJob -ErrorAction Stop
-    $r = Start-ThreadJob { 6 * 7 } | Receive-Job -Wait -AutoRemoveJob
-    if ($r -ne 42) { throw "Start-ThreadJob returned '$r'" }
-    "Start-ThreadJob returned $r"
+    $command = Get-Command Start-ThreadJob -ErrorAction Stop
+    $location = $command.ImplementingType.Assembly.Location
+    $root = [IO.Path]::Combine($env:XDG_DATA_HOME, 'powershell', 'Modules')
+    if ($command.CommandType -ne 'Cmdlet' -or -not $location.StartsWith($root)) { throw "$($command.CommandType) from '$location'" }
+    "cmdlet from $location"
 }
+# Running a thread job also needs a second runspace on another thread, which
+# is a host capability rather than an installer one: reported, not counted.
+try {
+    $job = Start-ThreadJob { 6 * 7 }
+    $result = $job | Wait-Job -Timeout 60 | Receive-Job -ErrorVariable jobErrors -ErrorAction SilentlyContinue
+    $reason = if ($job.JobStateInfo.Reason) { $job.JobStateInfo.Reason.GetBaseException().Message } else { '' }
+    Out-Probe "INFO Start-ThreadJob: state $($job.State), result '$result', errors '$jobErrors', reason '$reason'"
+    $job | Remove-Job -Force
+}
+catch { Out-Probe "INFO Start-ThreadJob threw: $($_.Exception.GetBaseException().Message)" }
 Test-Step 'Install Az.Accounts' {
-    Install-Module Az.Accounts -Force -ErrorAction Stop | Out-Null
+    Install-Module Az.Accounts -AcceptLicense -Force -ErrorAction Stop | Out-Null
     (Get-InstalledModule Az.Accounts -ErrorAction Stop).Version
 }
 # Whether Az.Accounts loads depends on the .NET libraries the APK ships, not on

@@ -137,7 +137,10 @@ try {
         Assert-Case 'Get-InstalledModule empty' @(Get-InstalledModule).Count 0
 
         if (-not $SkipAz) {
-            Install-Module Az.Resources
+            Install-Module Az.Resources -ErrorAction SilentlyContinue -ErrorVariable licence
+            Assert-Case 'licence acceptance required' ([string]$licence -like '*-AcceptLicense*') $true
+            Assert-Case 'nothing installed without acceptance' @(Get-InstalledModule Az.* -ErrorAction SilentlyContinue).Count 0
+            Install-Module Az.Resources -AcceptLicense
             $az = @(Get-InstalledModule Az.*)
             Assert-Case 'Az.Resources brings Az.Accounts' (($az.Name | Sort-Object) -join ',') 'Az.Accounts,Az.Resources'
             $job = Start-Job { param($p) $env:PSModulePath = $p; Import-Module Az.Accounts -ErrorAction Stop; (Get-Command -Module Az.Accounts).Count } -ArgumentList $env:PSModulePath

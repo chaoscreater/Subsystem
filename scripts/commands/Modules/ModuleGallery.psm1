@@ -281,6 +281,7 @@ function ConvertFrom-FeedEntry([Xml.XmlNode] $Entry, [Xml.XmlNamespaceManager] $
         Tags                 = $tags
         ProjectUri           = & $get 'ProjectUrl'
         LicenseAcceptance    = (& $get 'RequireLicenseAcceptance') -eq 'true'
+        LicenseUri           = & $get 'LicenseUrl'
         PackageSize          = $size
         PackageHash          = & $get 'PackageHash'
         PackageHashAlgorithm = & $get 'PackageHashAlgorithm'
@@ -669,7 +670,11 @@ function Install-GalleryModule {
                 $plan = @($planned.Values)
                 $needsLicense = @($plan | Where-Object LicenseAcceptance)
                 if ($needsLicense -and -not $AcceptLicense) {
-                    throw "$(($needsLicense | ForEach-Object Name) -join ', ') require you to accept a licence. Read it on the gallery, then run again with -AcceptLicense."
+                    $terms = ($needsLicense | ForEach-Object {
+                            $where = if ($_.LicenseUri) { $_.LicenseUri } else { "https://www.powershellgallery.com/packages/$($_.Name)/$($_.Version)" }
+                            "$($_.Name) $($_.Version) ($where)"
+                        }) -join '; '
+                    throw "These modules ask you to accept their licence first: $terms. Read it, then run the command again with -AcceptLicense."
                 }
                 $totalKB = [Math]::Round((($plan | Measure-Object PackageSize -Sum).Sum) / 1KB)
                 $what = ($plan | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', '
