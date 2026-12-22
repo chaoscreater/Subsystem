@@ -66,15 +66,31 @@ other library.
 
 ## What works, and what does not
 
-- **Script modules** (`.psm1`, `.ps1`) work as on any other PowerShell.
-- **Binary modules** (`.dll`) load when every .NET library they use is in
-  the app. The APK ships a 98-library payload
-  (`lib/minimal-assembly-order.txt`), not the full .NET runtime, so a module
-  that calls into a missing library fails at import or at first use with a
-  `FileNotFoundException` naming it.
-- **Az.** `Install-Module Az.Accounts` and the service modules install. Whether
-  they import is recorded by the device probe below; see the latest run of
-  the "Test module installer" workflow.
+Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23:
+
+- **Script modules** (`.psm1`, `.ps1`) install, import by name and run.
+  Receipt: PSWriteColor 1.0.7.
+- **Binary modules** (`.dll`) load from the module folder. Receipt:
+  Microsoft.PowerShell.ThreadJob 2.2.0, whose `Start-ThreadJob` cmdlet
+  resolves from `files/data/powershell/Modules/.../Microsoft.PowerShell.ThreadJob.dll`.
+  The APK ships a 98-library payload (`lib/minimal-assembly-order.txt`), not
+  the full .NET runtime, so a module that calls into a missing library fails
+  at import or first use with an error naming it.
+- **New runspaces lack the shipped cmdlets.** Commands that open another
+  runspace (`Start-ThreadJob`, `ForEach-Object -Parallel`) get a session
+  without the Management, Utility and Security cmdlets: the APK carries no
+  module manifests for them, and only the console's own sessions import them
+  by assembly (`modules/ConsoleSession.psm1`). `Start-ThreadJob { 6 * 7 }`
+  fails with "'Set-Location' is not recognized". This is host work, not
+  installer work.
+- **Az does not load yet.** `Install-Module Az.Accounts -AcceptLicense`
+  installs 5.5.5, but `Import-Module Az.Accounts` fails: Az.Accounts loads
+  its own `Microsoft.ApplicationInsights` 2.18, and the app has already loaded
+  2.23 from its assembly store, so .NET refuses the second copy ("A different
+  copy of assembly 'Microsoft.ApplicationInsights' is already loaded"). Every
+  Az service module needs Az.Accounts. The same version imports on a PC
+  (`tools/Test-ModuleGallery.ps1`). Az asks for licence acceptance: without
+  `-AcceptLicense`, `Install-Module` names the licence and installs nothing.
 - Not supported: other repositories (`-Repository` accepts only PSGallery),
   `-Scope AllUsers`, `Install-Script`, `Save-Module`, credentials and
   proxies.
@@ -89,7 +105,9 @@ other library.
 - `scripts/probes/modules/Profile.ps1`, run by `tools/Invoke-ModuleProbe.ps1`
   as the profile of a debuggable ConsoleHost build: resolves the commands from
   `PWSH_APP_SCRIPTS`, installs and imports a script module and a binary module
-  (`Microsoft.PowerShell.ThreadJob`, then runs `Start-ThreadJob`), installs
-  Az.Accounts and reports whether it imports, then uninstalls.
+  (`Microsoft.PowerShell.ThreadJob`, checking its cmdlet comes from the module
+  folder), reports what `Start-ThreadJob` does, installs Az.Accounts and
+  reports whether it imports, then uninstalls. Reported (INFO) lines describe
+  host limits and do not fail the probe.
 - `.github/workflows/test-modules.yml` runs both: the first on Linux, the
   second on an x86-64 Android emulator.
