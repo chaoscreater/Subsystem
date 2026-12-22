@@ -41,7 +41,7 @@ if ("$install" -notmatch 'Success') { throw "Install failed: $install" }
 
 Invoke-Adb shell run-as $Package mkdir -p files | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "run-as refused: the APK must be a -Debuggable build of $Package." }
-Invoke-Adb shell run-as $Package rm -f files/module-probe.log files/Profile.ps1 | Out-Null
+Invoke-Adb shell run-as $Package rm -f files/module-probe.log files/module-probe-exceptions.log files/Profile.ps1 | Out-Null
 $escapedProbe = $probe.Replace("'", "'\''")
 sh -c "'$Adb' exec-in run-as '$Package' sh -c 'cat > files/Profile.ps1' < '$escapedProbe'"
 if ($LASTEXITCODE -ne 0) { throw 'Could not place Profile.ps1.' }
@@ -68,6 +68,9 @@ while ([DateTime]::UtcNow -lt $deadline) {
 }
 
 Set-Content -LiteralPath (Join-Path $LogDirectory 'module-probe.log') -Value $log
+# Exceptions the probe saw on any thread, written even when the app dies.
+(Invoke-Adb shell run-as $Package cat files/module-probe-exceptions.log 2>$null) |
+    Set-Content -LiteralPath (Join-Path $LogDirectory 'module-probe-exceptions.log')
 Invoke-Adb logcat -d -v time 2>$null | Where-Object { $_ -match 'Pwsh|AndroidRuntime|DEBUG|libc' } |
     Set-Content -LiteralPath (Join-Path $LogDirectory 'logcat.txt')
 Invoke-Adb logcat -d -b crash -v time 2>$null | Set-Content -LiteralPath (Join-Path $LogDirectory 'crash.txt')

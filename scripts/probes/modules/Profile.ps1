@@ -91,7 +91,54 @@ function Get-ProbeErrorText($ErrorRecord) {
     ($parts -join ' <- ') -replace '\s+', ' '
 }
 function Test-AzStep([string] $Name, [scriptblock] $Body) {
+    # 'begin' marks where the probe was if the app dies during the step.
+    Out-Probe "INFO begin $Name"
     Test-Step $Name { try { & $Body } catch { throw (Get-ProbeErrorText $_) } }
+}
+
+# Exceptions on any thread go to module-probe-exceptions.log through handlers
+# built from expression trees: they need no PowerShell runspace, so they run
+# on threads PowerShell does not own, including one that is about to end the
+# process with an unhandled exception.
+$exceptionLog = Join-Path $PSScriptRoot 'module-probe-exceptions.log'
+$onFirstChance = $null
+try {
+    $E = [Linq.Expressions.Expression]
+    $appendText = [IO.File].GetMethod('AppendAllText', [type[]]@([string], [string]))
+    $concat = [string].GetMethod('Concat', [type[]]@([string[]]))
+    $threadText = $E::Call($E::Property($null, [Environment].GetProperty('CurrentManagedThreadId')), [int].GetMethod('ToString', [type[]]@()))
+    function New-LogCall([Linq.Expressions.Expression[]] $Parts) {
+        $line = $E::Call($concat, $E::NewArrayInit([string], $Parts))
+        $E::TryCatch($E::Call($appendText, $E::Constant($exceptionLog), $line), $E::Catch([Exception], $E::Empty()))
+    }
+    $sender = $E::Parameter([object], 'sender')
+    $u = $E::Parameter([UnhandledExceptionEventArgs], 'e')
+    $body = New-LogCall @($E::Constant('UNHANDLED thread '), $threadText, $E::Constant(' '), $E::Call($E::Property($u, 'ExceptionObject'), [object].GetMethod('ToString')), $E::Constant("`n"))
+    $onUnhandled = $E::Lambda([UnhandledExceptionEventHandler], $body, [Linq.Expressions.ParameterExpression[]]@($sender, $u)).Compile()
+    [AppDomain]::CurrentDomain.add_UnhandledException($onUnhandled)
+    $f = $E::Parameter([Runtime.ExceptionServices.FirstChanceExceptionEventArgs], 'e')
+    $ex = $E::Property($f, 'Exception')
+    $typeName = $E::Property($E::Call($ex, [object].GetMethod('GetType')), 'FullName')
+    $body = New-LogCall @($E::Constant('FIRST thread '), $threadText, $E::Constant(' '), $typeName, $E::Constant(': '), $E::Property($ex, 'Message'), $E::Constant("`n"))
+    $onFirstChance = $E::Lambda([EventHandler[Runtime.ExceptionServices.FirstChanceExceptionEventArgs]], $body, [Linq.Expressions.ParameterExpression[]]@($sender, $f)).Compile()
+    [AppDomain]::CurrentDomain.add_FirstChanceException($onFirstChance)
+    Out-Probe "INFO exception log on: $exceptionLog"
+}
+catch { Out-Probe "INFO exception log unavailable: $(Get-ProbeErrorText $_)" }
+
+Test-AzStep 'Load the Az.Accounts libraries one by one' {
+    $accounts = Get-InstalledModule Az.Accounts -ErrorAction Stop
+    $manifest = Import-PowerShellDataFile (Join-Path $accounts.InstalledLocation 'Az.Accounts.psd1')
+    foreach ($entry in @($manifest.RequiredAssemblies) + 'Microsoft.Azure.PowerShell.Cmdlets.Accounts.dll') {
+        $path = Join-Path $accounts.InstalledLocation $entry
+        Out-Probe "INFO   loading $entry"
+        $assembly = if (Test-Path -LiteralPath $path) { [Reflection.Assembly]::LoadFrom($path) } else { [Reflection.Assembly]::Load([IO.Path]::GetFileNameWithoutExtension($entry)) }
+        $missing = try { $null = $assembly.GetTypes(); '' } catch [Reflection.ReflectionTypeLoadException] {
+            '; types need ' + ((@($_.Exception.LoaderExceptions | ForEach-Object { if ($_ -is [IO.FileNotFoundException] -or $_ -is [IO.FileLoadException]) { $_.FileName } else { $_.Message } }) | Select-Object -Unique) -join ' | ')
+        }
+        Out-Probe "INFO   $($assembly.GetName().Name) $($assembly.GetName().Version) from '$($assembly.Location)'$missing"
+    }
+    'loaded'
 }
 Test-AzStep 'Import Az.Accounts' {
     Import-Module Az.Accounts -ErrorAction Stop
@@ -135,4 +182,5 @@ Test-Step 'Uninstall-Module' {
     if (Get-InstalledModule PSWriteColor -ErrorAction SilentlyContinue) { throw 'still installed' }
     'removed'
 }
+if ($onFirstChance) { [AppDomain]::CurrentDomain.remove_FirstChanceException($onFirstChance) }
 Out-Probe "DONE $probeFailures"
