@@ -53,6 +53,18 @@ function global:Set-WorkspaceLocation {
 $cdAlias=Get-Item -LiteralPath Alias:cd -ErrorAction Ignore
 if ($cdAlias) { Set-Alias cd Set-WorkspaceLocation -Option $cdAlias.Options -Scope Global -Force }
 else { Set-Alias cd Set-WorkspaceLocation -Scope Global }
+# Modules from Install-Module live in the user module folder under
+# XDG_DATA_HOME (docs/modules.md). Keep it on PSModulePath in every session so
+# Import-Module and command auto-loading find them after a restart.
+if ($env:XDG_DATA_HOME) {
+    $moduleRoot=[IO.Path]::Combine($env:XDG_DATA_HOME,'powershell','Modules')
+    [void][IO.Directory]::CreateDirectory($moduleRoot)
+    $modulePaths=@("$env:PSModulePath".Split([IO.Path]::PathSeparator,[StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { [IO.Path]::TrimEndingDirectorySeparator($_) })
+    if ($modulePaths -cnotcontains $moduleRoot) {
+        $env:PSModulePath=(@($moduleRoot)+$modulePaths) -join [IO.Path]::PathSeparator
+    }
+    Remove-Variable moduleRoot,modulePaths
+}
 function global:cd.. { Set-Location .. }
 function global:cd... { Set-Location ../.. }
 function global:Clear-Host { Write-Host -NoNewline "`e[2J`e[H" }

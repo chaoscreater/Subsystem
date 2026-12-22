@@ -7875,9 +7875,11 @@ function Get-StartupScriptAssets {
     $files.Add((Join-Path $root 'modules/ConsoleNative.psm1'))
     # Bundles shipped in the APK, until the setup.ps1 bundle option (ROADMAP O4)
     # selects them. Adb is PC tooling: its WinUSB transport is Windows-only.
-    $shippedBundles = @('Parsers','Android')
+    # Modules: Install-Module and friends (docs/modules.md); its commands share
+    # ModuleGallery.psm1, which ships beside them.
+    $shippedBundles = @('Parsers','Android','Modules')
     foreach ($bundle in Get-ChildItem -LiteralPath (Join-Path $root 'scripts/commands') -Directory -ErrorAction SilentlyContinue | Where-Object Name -in $shippedBundles | Sort-Object Name) {
-        foreach ($file in Get-ChildItem -LiteralPath $bundle.FullName -File -Filter '*.ps1' | Sort-Object Name) { $files.Add($file.FullName) }
+        foreach ($file in Get-ChildItem -LiteralPath $bundle.FullName -File | Where-Object Extension -in '.ps1','.psm1' | Sort-Object Name) { $files.Add($file.FullName) }
     }
     $byName = [System.Collections.Generic.SortedDictionary[string, byte[]]]::new([System.StringComparer]::Ordinal)
     foreach ($path in $files) {
