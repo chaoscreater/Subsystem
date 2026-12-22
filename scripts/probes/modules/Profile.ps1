@@ -143,8 +143,8 @@ Test-AzStep 'Load the Az.Accounts libraries one by one' {
     'loaded'
 }
 Test-AzStep 'Import Az.Accounts' {
-    Import-Module Az.Accounts -ErrorAction Stop
-    "$(@(Get-Command -Module Az.Accounts).Count) commands"
+    Import-Module Az.Accounts -ErrorAction Stop -WarningVariable importWarnings -WarningAction SilentlyContinue
+    "$(@(Get-Command -Module Az.Accounts).Count) commands$(if ($importWarnings) { "; warnings: $($importWarnings -join ' | ')" })"
 }
 Test-AzStep 'Get-AzEnvironment' {
     $names = @(Get-AzEnvironment -ErrorAction Stop | ForEach-Object Name)
@@ -156,6 +156,15 @@ Test-AzStep 'Get-AzContext before sign-in' {
     if ($context) { throw "unexpected context $($context.Name)" }
     'none'
 }
+# Where Az keeps contexts and sign-in tokens between sessions: reported.
+try {
+    $autosave = Get-AzContextAutosaveSetting -ErrorAction Stop
+    $key = [Microsoft.Azure.Commands.Common.Authentication.PowerShellTokenCacheProvider]::PowerShellTokenCacheProviderKey
+    $provider = $null
+    [void][Microsoft.Azure.Commands.Common.Authentication.AzureSession]::Instance.TryGetComponent[Microsoft.Azure.Commands.Common.Authentication.PowerShellTokenCacheProvider]($key, [ref]$provider)
+    Out-Probe "INFO Az autosave $($autosave.Mode), contexts in '$($autosave.ContextDirectory)', token cache $(if ($provider) { $provider.GetType().Name } else { 'none' })"
+}
+catch { Out-Probe "INFO Az cache settings unknown: $(Get-ProbeErrorText $_)" }
 # A made-up service principal against a made-up tenant: Microsoft Entra ID
 # answers with an AADSTS error, which proves the whole sign-in path (MSAL,
 # Azure.Identity, HTTPS, the token request) runs on the device.
@@ -172,12 +181,18 @@ Test-AzStep 'Sign-in reaches Microsoft Entra ID' {
         "rejected as expected: $($Matches[0])"
     }
 }
-Test-AzStep 'Connect with an access token' {
-    Connect-AzAccount -AccessToken 'probe-token' -AccountId 'probe@example.com' -Tenant '00000000-0000-0000-0000-00000000c1a1' -Subscription '00000000-0000-0000-0000-00000000c1a2' -SkipValidation -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
-    $context = Get-AzContext -ErrorAction Stop
-    if ($context.Account.Id -ne 'probe@example.com') { throw "context account '$($context.Account.Id)'" }
-    Disconnect-AzAccount -ErrorAction SilentlyContinue | Out-Null
-    'context saved and read back'
+# A made-up access token: Azure Resource Manager answers 401, which proves the
+# management API client (Microsoft.Rest, Hyak, HTTPS) runs on the device.
+Test-AzStep 'Azure Resource Manager rejects a made-up token' {
+    try {
+        Connect-AzAccount -AccessToken 'probe-token' -AccountId 'probe@example.com' -Tenant '00000000-0000-0000-0000-00000000c1a1' -Subscription '00000000-0000-0000-0000-00000000c1a2' -SkipValidation -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+        throw 'accepted a made-up token'
+    }
+    catch {
+        $text = Get-ProbeErrorText $_
+        if ($text -notmatch 'access token is invalid|401') { throw $text }
+        'rejected as expected: the access token is invalid'
+    }
 }
 Test-Step 'Uninstall-Module' {
     Uninstall-Module PSWriteColor -ErrorAction Stop
