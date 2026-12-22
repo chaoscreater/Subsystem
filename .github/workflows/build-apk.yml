@@ -1,0 +1,131 @@
+# Builds the Subsystem (Pwsh) APK on a GitHub-hosted runner, so nothing is
+# installed on your own computer.
+#
+# Run it from the repository's Actions tab: "Build APK" > "Run workflow".
+# When it finishes, the APK is a download under "Artifacts" on the run page.
+#
+# Signing: setup.ps1 accepts only the author's own signing key for a normal
+# build. This workflow uses the script's built-in diagnostic route instead: it
+# creates a throwaway key on the runner for each run and builds a separate,
+# debuggable app (package dev.mansfieldplumbing.pwsh.ci). The key is never
+# stored, so every build has a different signer: uninstall the previous build
+# from the device before installing a newer one.
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Device type (arm64 = most phones, x64 = Android emulator, arm32 = older 32-bit devices and some TVs)
+        type: choice
+        options: [arm64, x64, arm32, all]
+        default: arm64
+      startup:
+        description: What the app opens (ConsoleHost = the console, Profile = runs Profile.ps1 only)
+        type: choice
+        options: [ConsoleHost, Profile]
+        default: ConsoleHost
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.architecture }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: ${{ fromJSON(inputs.architecture == 'all' && '["arm64","x64","arm32"]' || format('["{0}"]', inputs.architecture)) }}
+    env:
+      # The README pins PowerShell 7.7.0 GA. Hash from the release's hashes.sha256.
+      PWSH_VERSION: 7.7.0
+      PWSH_SHA256: c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install PowerShell ${{ env.PWSH_VERSION }} (hash-checked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/powershell.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz"
+          echo "${PWSH_SHA256}  ${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/pwsh"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/pwsh"
+          chmod +x "$RUNNER_TEMP/pwsh/pwsh"
+          echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
+
+      - name: Create a throwaway signing key for this run
+        id: key
+        shell: pwsh
+        run: |
+          if ($PSVersionTable.PSVersion.ToString() -ne $env:PWSH_VERSION) {
+              throw "Expected PowerShell $env:PWSH_VERSION, got $($PSVersionTable.PSVersion)."
+          }
+          # Outside the checkout: setup.ps1 refuses a key inside the repository.
+          $keyDirectory = Join-Path $env:RUNNER_TEMP 'signing'
+          New-Item -ItemType Directory -Path $keyDirectory -Force | Out-Null
+          $keyPath = Join-Path $keyDirectory 'ci-signing.pfx'
+          $rsa = [System.Security.Cryptography.RSA]::Create(3072)
+          try {
+              $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                  'CN=Subsystem CI throwaway build key', $rsa,
+                  [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+                  [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+              $certificate = $request.CreateSelfSigned(
+                  [DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddYears(30))
+              try {
+                  # setup.ps1 opens the key file with the password 'android'.
+                  $pfx = $certificate.ExportPkcs12(
+                      [System.Security.Cryptography.X509Certificates.Pkcs12ExportPbeParameters]::Pbes2Aes256Sha256,
+                      'android')
+                  [System.IO.File]::WriteAllBytes($keyPath, $pfx)
+                  $sha256 = [Convert]::ToHexString(
+                      [System.Security.Cryptography.SHA256]::HashData($certificate.RawData))
+              }
+              finally { $certificate.Dispose() }
+          }
+          finally { $rsa.Dispose() }
+          "path=$keyPath" >> $env:GITHUB_OUTPUT
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+          Write-Host "Throwaway signing certificate SHA-256: $sha256"
+
+      - name: Build the APK (setup.ps1 steps 1-9)
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.architecture }}
+          STARTUP: ${{ inputs.startup }}
+          KEY_PATH: ${{ steps.key.outputs.path }}
+          KEY_SHA256: ${{ steps.key.outputs.sha256 }}
+        run: |
+          $apk = Join-Path $env:RUNNER_TEMP "apk/subsystem-$env:ARCH-$env:STARTUP.apk"
+          New-Item -ItemType Directory -Path (Split-Path $apk) -Force | Out-Null
+          pwsh -NoProfile -File ./setup.ps1 -Headless -Step 9 `
+              -Architecture $env:ARCH -Startup $env:STARTUP `
+              -SideBySide -Debuggable `
+              -DiagnosticPackageName 'dev.mansfieldplumbing.pwsh.ci' `
+              -DiagnosticSigningCertificateSha256 $env:KEY_SHA256 `
+              -SigningKeyPath $env:KEY_PATH `
+              -ApkPath $apk -AcceptWritePlan
+          if ($LASTEXITCODE -ne 0) { throw "setup.ps1 exited with code $LASTEXITCODE." }
+          if (-not (Test-Path -LiteralPath $apk)) { throw "setup.ps1 finished but wrote no APK at $apk." }
+          "APK_PATH=$apk" >> $env:GITHUB_ENV
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: subsystem-${{ matrix.architecture }}-${{ inputs.startup }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Delete the throwaway key
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/signing"
