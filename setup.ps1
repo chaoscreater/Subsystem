@@ -1634,6 +1634,24 @@ function Invoke-InspectionStep {
     $script:BuildContext.PayloadCandidates = $candidates
 }
 
+function Get-RuntimeFacadeNames {
+    # The runtime pack's facades: images that define no type of their own (only
+    # <Module>) and forward at least one. Sorted, so the payload order is stable.
+    $names = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($candidate in $script:BuildContext.PayloadCandidates) {
+        if ($candidate.ReferenceOnly -or $candidate.PackageId -notlike 'Microsoft.NETCore.App.Runtime.*') { continue }
+        if ((Get-PayloadCandidateRank -Candidate $candidate) -gt 1) { continue }
+        $pe = [Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new([byte[]]$candidate.Bytes, $false))
+        try {
+            if (-not $pe.HasMetadata) { continue }
+            $metadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+            if ($metadata.TypeDefinitions.Count -le 1 -and $metadata.ExportedTypes.Count -gt 0) { [void]$names.Add($candidate.Name) }
+        }
+        finally { $pe.Dispose() }
+    }
+    @($names)
+}
+
 function Get-PayloadCandidateRank {
     param([Parameter(Mandatory)][pscustomobject] $Candidate)
 
@@ -3511,6 +3529,17 @@ function Invoke-SelectionStep {
     $manifest = @(Get-MinimalAssemblyManifest)
     if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
     if ($SurfacePath) { $manifest += 'Pwsh.Surface.dll' }
+    # The console installs modules from the PowerShell Gallery (docs/modules.md).
+    # Libraries built for .NET Standard or .NET Framework name the .NET facades
+    # (mscorlib, System.Runtime.Extensions, System.Threading.Tasks.Extensions,
+    # ...), which hold no code and only forward types to assemblies already in
+    # the payload. A console build carries every facade the runtime pack ships,
+    # so those names resolve as they do on a PC. Profile builds stay minimal.
+    $facades = @()
+    if ($Startup -eq 'ConsoleHost') {
+        $facades = @(Get-RuntimeFacadeNames | Where-Object { $manifest -notcontains $_ })
+        $manifest += $facades
+    }
     Add-GeneratedAssemblyCandidates
 
     $selected = [ordered]@{}
@@ -3589,6 +3618,11 @@ function Invoke-SelectionStep {
     }
 
     $script:BuildContext.SelectedAssemblies = $selected
+    if ($facades.Count) {
+        $facadeBytes = 0
+        foreach ($name in $facades) { $facadeBytes += ([byte[]]$selected[$name].Bytes).Length }
+        Write-Host ('[PASS] Console build: {0} .NET facades added for gallery modules ({1:N0} KB IL).' -f $facades.Count, ($facadeBytes / 1KB)) -ForegroundColor Green
+    }
     Write-Host "[PASS] Step 4 complete: $($selected.Count) ordered runtime assemblies selected in memory; $converted ReadyToRun images re-emitted IL-only; reference-only images and Probe.r2r.dll rejected." -ForegroundColor Green
 }
 

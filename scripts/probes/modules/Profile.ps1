@@ -173,7 +173,7 @@ Test-AzStep 'Sign-in reaches Microsoft Entra ID' {
     }
 }
 Test-AzStep 'Connect with an access token' {
-    Connect-AzAccount -AccessToken 'probe-token' -AccountId 'probe@example.com' -Tenant '00000000-0000-0000-0000-00000000c1a1' -SkipContextPopulation -SkipValidation -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
+    Connect-AzAccount -AccessToken 'probe-token' -AccountId 'probe@example.com' -Tenant '00000000-0000-0000-0000-00000000c1a1' -Subscription '00000000-0000-0000-0000-00000000c1a2' -SkipValidation -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null
     $context = Get-AzContext -ErrorAction Stop
     if ($context.Account.Id -ne 'probe@example.com') { throw "context account '$($context.Account.Id)'" }
     Disconnect-AzAccount -ErrorAction SilentlyContinue | Out-Null
