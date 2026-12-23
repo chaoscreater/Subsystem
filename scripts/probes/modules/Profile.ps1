@@ -285,8 +285,9 @@ if ([IO.File]::Exists($stageMarker)) {
     }
     # The sign-in a phone user needs. Runs beside the probe, because it waits
     # for the code to be entered. The code's prompt is checked, and that the
-    # console's own Stop ends the wait. Console text would not show in the app,
-    # so it is told apart.
+    # console's own Stop ends the wait. Console text is collected here, since
+    # the tab running this probe would take it; stage 1 checks that a tab
+    # shows it.
     Test-AzStep 'Exchange device code sign-in shows its code and stops' {
         $console = [IO.StringWriter]::new()
         $original = [Console]::Out
@@ -316,13 +317,15 @@ if ([IO.File]::Exists($stageMarker)) {
                 if ($seen -and -not $stopped) { throw "the code showed in the $seen stream, but Stop did not end the wait within 30 s" }
             }
             if (-not $seen) { throw "no code after $([int]$watch.Elapsed.TotalSeconds) s; $(($streams.GetEnumerator() | ForEach-Object { "$($_.Key) '$($_.Value)'" }) -join ', '), errors '$($shell.Streams.Error)', ended '$ended'" }
-            if ($seen -eq 'console text') { throw 'the code is written to the process console, which the app does not show' }
             "in the $seen stream; Stop took $($stopTime.ToString('N1')) s"
         }
         finally { [Console]::SetOut($original) }
     }
     if ($onFirstChance) { [AppDomain]::CurrentDomain.remove_FirstChanceException($onFirstChance) }
     [IO.File]::Delete($stageMarker)
+    # For the runner's screenshot: one line through each way of printing.
+    [Console]::WriteLine('Console text shows here.')
+    Write-Host 'Write-Host shows here.'
     Out-Probe "DONE $probeFailures"
     return
 }
@@ -411,6 +414,31 @@ Test-Step 'Console cancel handlers work' {
         if (-not $source.IsCancellationRequested) { throw "the handler was not called in round $round" }
     }
     'called twice'
+}
+Test-Step 'Console text and colours reach the tab' {
+    # The console's own function, with the writer's lock held so that the tab
+    # running this probe does not take the text first.
+    $consoleSource = [Management.Automation.Language.Parser]::ParseFile((Join-Path $env:PWSH_APP_SCRIPTS 'ConsoleSession.psm1'), [ref]$null, [ref]$null)
+    . ([scriptblock]::Create($consoleSource.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Receive-ConsoleText' }, $true).Extent.Text))
+    $model = [pscustomobject]@{ Received = [Collections.Generic.List[string]]::new() }
+    $model | Add-Member ScriptMethod Write { param($kind, $value) $this.Received.Add("${kind}:$value") }
+    $writer = [AppContext]::GetData('Pwsh.ConsoleText').Writer
+    [Threading.Monitor]::Enter($writer)
+    try {
+        Receive-ConsoleText $model
+        $model.Received.Clear()
+        $before = [Console]::ForegroundColor
+        [Console]::ForegroundColor = 'Red'
+        [Console]::WriteLine('one')
+        [Console]::ResetColor()
+        [Console]::ForegroundColor = $before
+        [Console]::Error.WriteLine('two')
+        Receive-ConsoleText $model
+        Receive-ConsoleText $model
+    }
+    finally { [Threading.Monitor]::Exit($writer) }
+    if ("$($model.Received)" -cne "Output:one`ntwo`n") { throw "got '$($model.Received)'" }
+    'received once'
 }
 Test-Step 'A plain new runspace has the basic commands' {
     $shell = [powershell]::Create()

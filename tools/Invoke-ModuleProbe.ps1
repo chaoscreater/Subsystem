@@ -90,6 +90,10 @@ while ([DateTime]::UtcNow -lt $deadline) {
 }
 
 Set-Content -LiteralPath (Join-Path $LogDirectory 'module-probe.log') -Value $log
+# What the console shows once the probe has ended.
+Start-Sleep -Seconds 5
+$escapedPicture = (Join-Path $LogDirectory 'screen.png').Replace("'", "'\''")
+sh -c "'$Adb' exec-out screencap -p > '$escapedPicture'"
 # Exceptions the probe saw on any thread, written even when the app dies.
 (Invoke-Adb shell run-as $Package cat files/module-probe-exceptions.log 2>$null) |
     Set-Content -LiteralPath (Join-Path $LogDirectory 'module-probe-exceptions.log')

@@ -1424,6 +1424,45 @@ function Get-FieldRvaDataSize($Reader, $Field) {
     }
 }
 
+function Disable-ConsoleColor {
+    # System.Console on Android throws PlatformNotSupportedException when code
+    # sets, reads or resets a console colour, which modules do before printing
+    # a message (Exchange Online, its sign-in code). On a PC without a terminal
+    # those calls do nothing. Here they get the same: each method's entry in the
+    # metadata points to a body the library already has, an empty one or one
+    # that returns 0, so no code is added and nothing else changes.
+    param([Parameter(Mandatory)][byte[]] $Image)
+    $pe = [Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new($Image, $false))
+    try {
+        $metadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+        $methods = @{}
+        $bodies = @{}
+        foreach ($handle in $metadata.MethodDefinitions) {
+            $method = $metadata.GetMethodDefinition($handle)
+            if ($method.RelativeVirtualAddress -eq 0) { continue }
+            $il = [Convert]::ToHexString([Reflection.Metadata.PEReaderExtensions]::GetMethodBody($pe, $method.RelativeVirtualAddress).GetILBytes())
+            if (-not $bodies.ContainsKey($il)) { $bodies[$il] = $method.RelativeVirtualAddress }
+            if ($metadata.GetString($metadata.GetTypeDefinition($method.GetDeclaringType()).Name) -ceq 'ConsolePal') {
+                $methods[$metadata.GetString($method.Name)] = @{ Row = [Reflection.Metadata.Ecma335.MetadataTokens]::GetRowNumber($handle); Il = $il }
+            }
+        }
+        $table = [Reflection.Metadata.Ecma335.TableIndex]::MethodDef
+        $rows = $pe.PEHeaders.MetadataStartOffset + [Reflection.Metadata.Ecma335.MetadataReaderExtensions]::GetTableMetadataOffset($metadata, $table)
+        $rowSize = [Reflection.Metadata.Ecma335.MetadataReaderExtensions]::GetTableRowSize($metadata, $table)
+        $result = [byte[]]$Image.Clone()
+        # IL: 2A is ret; 16 2A is ldc.i4.0, ret; 73 (token) 7A is newobj, throw.
+        foreach ($entry in @{ set_ForegroundColor = '2A'; set_BackgroundColor = '2A'; ResetColor = '2A'; get_ForegroundColor = '162A'; get_BackgroundColor = '162A' }.GetEnumerator()) {
+            $method = $methods[$entry.Key]
+            if (-not $method -or $method.Il -notmatch '^73[0-9A-F]{8}7A$') { throw "System.Console's $($entry.Key) no longer just throws; review Disable-ConsoleColor." }
+            if (-not $bodies.ContainsKey($entry.Value)) { throw "System.Console has no method body $($entry.Value) for $($entry.Key)." }
+            # The first column of a MethodDef row is the body's address.
+            [Buffer]::BlockCopy([BitConverter]::GetBytes([int]$bodies[$entry.Value]), 0, $result, $rows + $rowSize * ($method.Row - 1), 4)
+        }
+        , $result
+    }
+    finally { $pe.Dispose() }
+}
+
 function ConvertTo-IlOnlyImage {
     param([Parameter(Mandatory)][byte[]]$Image, [Parameter(Mandatory)][byte[]]$Template)
     $pe = [Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new($Image, $false))
@@ -3619,6 +3658,12 @@ function Invoke-SelectionStep {
         $copy.IsReadyToRun = $false
         $selected[$name] = $copy
         $converted++
+    }
+    if ($Startup -eq 'ConsoleHost') {
+        $copy = $selected['System.Console.dll'].PSObject.Copy()
+        $copy.Bytes = Disable-ConsoleColor -Image ([byte[]]$copy.Bytes)
+        $selected['System.Console.dll'] = $copy
+        Write-Host '[PASS] Console build: console colour calls do nothing instead of failing.' -ForegroundColor Green
     }
 
     $script:BuildContext.SelectedAssemblies = $selected

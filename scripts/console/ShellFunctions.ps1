@@ -77,13 +77,15 @@ if ([OperatingSystem]::IsAndroid() -and [IO.File]::Exists($builtInModules) -and 
     catch { & $noticeAfterCommand "Start-ThreadJob and ForEach-Object -Parallel may lack basic commands: $($_.Exception.Message)" }
 }
 # .NET on Android publishes no list of its libraries, which Microsoft Graph
-# needs, and refuses Ctrl+C handlers, which Exchange Online adds
+# needs. It refuses Ctrl+C handlers, which Exchange Online adds, and sends
+# console text, such as Exchange's sign-in code, to the system log
 # (AndroidRuntime.psm1). Set before any module loads.
 $androidRuntime=[IO.Path]::Combine($PSScriptRoot,'AndroidRuntime.psm1')
 if ([OperatingSystem]::IsAndroid() -and [IO.File]::Exists($androidRuntime) -and ![AppContext]::GetData('Pwsh.CancelKeyPress')) {
     try {
         Import-Module $androidRuntime -ErrorAction Stop
         [void](Set-RuntimeLibraryList -Path ([IO.Path]::Combine($PSScriptRoot,'RuntimeLibraries.txt')))
+        [AppContext]::SetData('Pwsh.ConsoleText',(Enable-ConsoleText))
         [AppContext]::SetData('Pwsh.CancelKeyPress',(Enable-ConsoleCancelEvent))
         Remove-Module AndroidRuntime
     }

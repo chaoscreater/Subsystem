@@ -1,5 +1,5 @@
-# AndroidRuntime.psm1: two things modules expect of .NET that it does not do
-# on Android. ShellFunctions.ps1 calls both once per app process.
+# AndroidRuntime.psm1: things modules expect of .NET that it does not do on
+# Android. ShellFunctions.ps1 calls each once per app process.
 Set-StrictMode -Version Latest
 
 function Set-RuntimeLibraryList {
@@ -52,4 +52,17 @@ function Enable-ConsoleCancelEvent {
     $E::Lambda([Action[Runtime.InteropServices.PosixSignalContext]], $guarded, [Linq.Expressions.ParameterExpression[]]@($context)).Compile()
 }
 
-Export-ModuleMember -Function Set-RuntimeLibraryList, Enable-ConsoleCancelEvent
+function Enable-ConsoleText {
+    # Text written with [Console]::Write goes to Android's system log, which
+    # nobody using the app sees; Exchange Online prints its sign-in code this
+    # way. Collect it in memory instead. Receive-ConsoleText
+    # (modules/ConsoleSession.psm1) moves it to the tab whose command is
+    # running, under the lock the synchronized writer itself takes.
+    $text = [IO.StringWriter]::new()
+    $writer = [IO.TextWriter]::Synchronized($text)
+    [Console]::SetOut($writer)
+    [Console]::SetError($writer)
+    @{ Writer = $writer; Text = $text.GetStringBuilder() }
+}
+
+Export-ModuleMember -Function Set-RuntimeLibraryList, Enable-ConsoleCancelEvent, Enable-ConsoleText

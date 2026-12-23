@@ -140,6 +140,13 @@ try {
         Assert-Case 'library list content' ([AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')) ((@('System.Memory.dll', 'Newtonsoft.Json.dll') | ForEach-Object { [IO.Path]::Combine($PSHOME, $_) }) -join [IO.Path]::PathSeparator)
     }
     finally { [AppContext]::SetData('TRUSTED_PLATFORM_ASSEMBLIES', $published) }
+    $consoleOut, $consoleError = [Console]::Out, [Console]::Error
+    try {
+        $collected = Enable-ConsoleText
+        [Console]::WriteLine('one'); [Console]::Error.WriteLine('two')
+    }
+    finally { [Console]::SetOut($consoleOut); [Console]::SetError($consoleError) }
+    Assert-Case 'console text collected in order' $collected.Text.ToString() "one$([Environment]::NewLine)two$([Environment]::NewLine)"
     Remove-Module AndroidRuntime
 
     if (-not $Offline) {

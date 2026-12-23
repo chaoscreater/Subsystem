@@ -40,6 +40,11 @@ other library.
   in the newest version that satisfies the range, unless a satisfying version
   is already installed. `Uninstall-Module` refuses while another installed
   module still needs the one being removed (`-Force` overrides).
+- **Beside PowerShellGet.** Some modules (ExchangeOnlineManagement) depend on
+  PowerShellGet, whose `Install-Module` and four other commands have the same
+  names. It would not set aside libraries the app already has (below), so each
+  console session gives the app's five commands aliases, which PowerShell
+  finds before imported functions.
 
 ## Libraries the app already has
 
@@ -60,18 +65,70 @@ the same or a newer version, the module's copy moves into the module's
 `AppProvidedAssemblies`. PowerShell then finds no file and loads the app's
 copy by name: the library a PC would have used. Only libraries served from
 the store count, so on a PC nothing moves. If a later app build stops
-shipping such a library, reinstall the module with `-Force`.
+shipping such a library, or starts shipping one that an installed module
+brought itself, reinstall the module with `-Force`.
 
-## .NET facades in console builds
+## Libraries in console builds
 
-Libraries built for .NET Standard or .NET Framework name .NET facades such as
-`mscorlib`, `System.Runtime.Extensions` and `System.Threading.Tasks.Extensions`.
-Facades hold no code; they forward types to the assemblies that now contain
-them. The minimal payload (`lib/minimal-assembly-order.txt`) leaves them out,
-so such a library could load but failed when it reached a missing name
-(Az.Accounts did, at sign-in). ConsoleHost builds add every facade the pinned
-runtime pack ships: 61 on .NET 11.0.0, about 1 MB of IL in the assembly
-store. Profile builds keep the minimal payload.
+A module may use any library that comes with .NET or PowerShell on a PC. The
+minimal payload (`lib/minimal-assembly-order.txt`) leaves most of them out.
+ConsoleHost builds add:
+
+- every managed library in the pinned .NET runtime pack, including the facades
+  (`mscorlib`, `System.Runtime.Extensions`, ...) that libraries built for .NET
+  Standard or .NET Framework name;
+- `Microsoft.PowerShell.ConsoleHost`, which PowerShell's default session reads
+  for `Start-Transcript`: `[powershell]::Create()` does not open without it;
+- `System.ServiceModel.Primitives`, `System.Security.Cryptography.Xml` and
+  `Microsoft.Extensions.ObjectPool`, which Az.Compute needs to import.
+
+Profile builds keep the minimal payload. Still left out, of what PowerShell
+ships on a PC: the C# compiler (`Microsoft.CodeAnalysis`), so `Add-Type` with
+source code does not work, and PowerShell's Windows compatibility libraries
+(`System.Management`, `System.Drawing.Common`, `System.Data.SqlClient`,
+`System.DirectoryServices`, ...). A module that needs one fails with an error
+naming it.
+
+## What the app sets up for modules
+
+`scripts/console/ShellFunctions.ps1` closes the gaps between .NET on Android
+and on a PC that modules run into, once per app process:
+
+- **Commands in new runspaces** (`BuiltInModules.psm1`). `Start-ThreadJob` and
+  `ForEach-Object -Parallel` open sessions the console does not prepare. On a
+  PC those load `Set-Location`, `Write-Output` and the rest on first use from
+  manifests in `$PSHOME/Modules`. The app writes the same manifests, from the
+  command lists in its own libraries, and rewrites them when an update changes
+  the libraries.
+- **The library list** (`AndroidRuntime.psm1`). .NET on a PC publishes the
+  paths of its libraries as `TRUSTED_PLATFORM_ASSEMBLIES`; modules that keep
+  their libraries to themselves read it to know which to leave to .NET. The app
+  publishes the names in its assembly store, from `RuntimeLibraries.txt`, which
+  the build writes. Nothing lies at those paths.
+- **Ctrl+C handlers** (`AndroidRuntime.psm1`). Adding a handler to
+  `Console.CancelKeyPress` throws `PlatformNotSupportedException` on Android.
+  The app fills in .NET's private registration field, so handlers can be added,
+  and the console's Stop raises the event. A .NET version that keeps the field
+  elsewhere gets a notice in the console, not a crash. As on a PC, the event
+  reaches every handler in the process, so Stop in one tab also cancels a
+  sign-in waiting in another.
+- **Console text** (`AndroidRuntime.psm1`). `[Console]::WriteLine` goes to
+  Android's system log, which the app does not show. The app collects it in
+  memory and shows it in the tab whose command is running
+  (`Receive-ConsoleText` in `modules/ConsoleSession.psm1`); with commands
+  running in several tabs it can show in either. Text written while no command
+  runs shows with the next one.
+- **Console colours** (`Disable-ConsoleColor` in `setup.ps1`). Setting,
+  reading or resetting a colour with `[Console]` throws on Android. The build
+  points those five methods of `System.Console` at bodies the library already
+  has, so they do nothing, as on a PC without a terminal. This is the one
+  Microsoft library whose behaviour the build changes, after its package has
+  passed the digest check. If a new runtime pack changes those methods, the
+  build stops.
+- **Microsoft Graph defaults.** Graph's libraries can save a sign-in or open a
+  browser only on Windows, macOS and Linux. `$PSDefaultParameterValues` gets
+  `Connect-MgGraph:ContextScope = 'Process'` and
+  `Connect-MgGraph:UseDeviceCode = $true` in each session, unless already set.
 
 ## Integrity
 
@@ -105,9 +162,9 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
 - **Binary modules** (`.dll`) load from the module folder. Receipt:
   Microsoft.PowerShell.ThreadJob 2.2.0, whose `Start-ThreadJob` cmdlet
   resolves from `files/data/powershell/Modules/.../Microsoft.PowerShell.ThreadJob.dll`.
-  The APK does not carry the whole .NET runtime, so a module that calls into
-  a runtime library the app leaves out fails at import or first use with an
-  error naming it.
+- **Parallel commands.** `Start-ThreadJob`, `ForEach-Object -Parallel` (with
+  and without `-AsJob`) and `[powershell]::Create()` have PowerShell's basic
+  commands and the installed modules.
 - **Az.Accounts loads and signs in.** `Install-Module Az.Accounts -AcceptLicense`
   installs 5.5.5 and uses the app's `Microsoft.ApplicationInsights`.
   `Import-Module Az.Accounts` gives 47 commands; `Get-AzEnvironment` and
@@ -121,13 +178,20 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
   the app rather than Az: see [Az sign-ins](#az-sign-ins).
 - Az asks for licence acceptance: without `-AcceptLicense`, `Install-Module`
   names each licence and installs nothing.
-- **New runspaces lack the shipped cmdlets.** Commands that open another
-  runspace (`Start-ThreadJob`, `ForEach-Object -Parallel`) get a session
-  without the Management, Utility and Security cmdlets: the APK carries no
-  module manifests for them, and only the console's own sessions import them
-  by assembly (`modules/ConsoleSession.psm1`). `Start-ThreadJob { 6 * 7 }`
-  fails with "'Set-Location' is not recognized". This is host work, not
-  installer work.
+- **Az.Resources and Az.Compute** import and reach Azure Resource Manager,
+  which refuses a made-up token; `New-AzVMConfig` builds a configuration.
+- **Microsoft Graph** (Microsoft.Graph.Authentication and .Users) imports and
+  reaches Microsoft Entra ID and Graph, which refuse made-up credentials.
+  `Connect-MgGraph` shows a code to enter in a browser on any device. The
+  sign-in lasts until the app closes.
+- **Exchange Online** (ExchangeOnlineManagement) imports and reaches Microsoft
+  Entra ID and Exchange Online, which refuse made-up credentials. Sign in with
+  `Connect-ExchangeOnline -Device`, which shows a code; without `-Device` it
+  asks for a browser window, which its libraries cannot open on Android. Stop
+  ends the wait for the code. The sign-in lasts until the app closes.
+  Importing it can show the warning "InternalWebProxy: Could not load file or
+  assembly 'Microsoft.CodeAnalysis'", from PowerShellGet; it does no harm.
+- Not tested: a real account with any of these, or a physical phone.
 - Not supported: other repositories (`-Repository` accepts only PSGallery),
   `-Scope AllUsers`, `Install-Script`, `Save-Module`, credentials and
   proxies.
@@ -189,7 +253,7 @@ What is stored, and how it is protected:
 
 - `tools/Test-ModuleGallery.ps1`: on a PC, by bare name through `PATH`, into a
   temporary folder. Offline cases (version ordering, ranges, the archive
-  guard) and online ones against the real gallery (search, install, import,
+  guard, the built-in manifests, the library list, console text) and online ones against the real gallery (search, install, import,
   dependencies, update, the uninstall guard, a tampered digest, `-WhatIf`,
   Az.Resources with Az.Accounts, and Az sign-in saving across three separate
   PowerShell processes with Az in memory-only mode, as on Android).
@@ -198,7 +262,8 @@ What is stored, and how it is protected:
   as the profile of a debuggable ConsoleHost build: resolves the commands from
   `PWSH_APP_SCRIPTS`, installs and imports a script module and a binary module
   (`Microsoft.PowerShell.ThreadJob`, checking its cmdlet comes from the module
-  folder), reports what `Start-ThreadJob` does, installs Az.Accounts and
+  folder), checks the library list, Ctrl+C handlers, console text and colours,
+  and commands in new runspaces, thread jobs and `ForEach-Object -Parallel`, installs Az.Accounts and
   checks that it uses the app's ApplicationInsights, loads its libraries one
   by one (listing any names they need that the app lacks), imports it, runs
   `Get-AzEnvironment` and `Get-AzContext`, makes the two refused sign-in
@@ -208,7 +273,10 @@ What is stored, and how it is protected:
   checks that the account and token cache came back, that the file is private
   and in `no_backup`, how long the after-command check takes, and that
   `Enable-`, `Disable-AzContextAutosave` and `Clear-AzContext` behave as
-  described above. Reported (INFO) lines describe host limits and do not fail
+  described above. It then installs, imports and signs in to Az.Resources,
+  Az.Compute, Microsoft Graph and Exchange Online with made-up credentials,
+  expecting each service's own refusal, and checks that Stop ends an Exchange
+  sign-in that is waiting for its code. Reported (INFO) lines describe host limits and do not fail
   the probe. Exceptions from every thread go to
   `module-probe-exceptions.log`, which survives the app dying.
 - `.github/workflows/test-modules.yml` runs both: the first on Linux, the

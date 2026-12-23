@@ -334,6 +334,19 @@ function Stop-ConsoleSubmission {
     }
 }
 
+function Receive-ConsoleText {
+    # Text a command wrote straight to the process console
+    # (AndroidRuntime.psm1). The console is one per process, so with commands
+    # running in several tabs it can show in either.
+    param($Model)
+    $console = [AppContext]::GetData('Pwsh.ConsoleText')
+    if (-not $console -or $console.Text.Length -eq 0) { return }
+    [Threading.Monitor]::Enter($console.Writer)
+    try { $text = $console.Text.ToString(); [void]$console.Text.Clear() }
+    finally { [Threading.Monitor]::Exit($console.Writer) }
+    if ($text) { $Model.Write('Output', $text) }
+}
+
 function Receive-ConsoleSubmission {
     param($Session, $Model)
     $pipeline = $Session.Invocation
@@ -353,6 +366,7 @@ function Receive-ConsoleSubmission {
     foreach ($record in $pipeline.Streams.Information.ReadAll()) {
         $Model.Write('Output', "$($record.MessageData)`n")
     }
+    Receive-ConsoleText $Model
     foreach ($record in $pipeline.Streams.Progress.ReadAll()) {
         $completed = $record.RecordType -eq 'Completed'
         $Model.WriteProgress($record.ActivityId, $record.Activity, $record.StatusDescription, $record.PercentComplete, $completed)
