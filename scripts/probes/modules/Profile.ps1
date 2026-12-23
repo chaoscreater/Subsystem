@@ -296,6 +296,8 @@ if ([IO.File]::Exists($stageMarker)) {
             $shell = [powershell]::Create()
             [void]$shell.AddScript('Import-Module ExchangeOnlineManagement; Connect-ExchangeOnline -Device -ShowBanner:$false')
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
+            # Reading it while the command runs would otherwise wait for its end.
+            $output.EnumeratorNeverBlocks = $true
             $pending = $shell.BeginInvoke([Management.Automation.PSDataCollection[psobject]]::new(), $output)
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $seen = $null
@@ -310,6 +312,9 @@ if ([IO.File]::Exists($stageMarker)) {
             else {
                 $consoleSource = [Management.Automation.Language.Parser]::ParseFile((Join-Path $env:PWSH_APP_SCRIPTS 'ConsoleSession.psm1'), [ref]$null, [ref]$null)
                 . ([scriptblock]::Create($consoleSource.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Stop-ConsoleSubmission' }, $true).Extent.Text))
+                Start-Sleep -Seconds 3
+                if ($seen -and $pending.IsCompleted) { throw "the code showed in the $seen stream, but the sign-in ended before Stop" }
+                $shownAfter = $watch.Elapsed.TotalSeconds - 3
                 $watch.Restart()
                 Stop-ConsoleSubmission @{ Invocation = $shell; Result = $pending; Stop = $null }
                 $stopped = $pending.AsyncWaitHandle.WaitOne(30000)
@@ -317,7 +322,7 @@ if ([IO.File]::Exists($stageMarker)) {
                 if ($seen -and -not $stopped) { throw "the code showed in the $seen stream, but Stop did not end the wait within 30 s" }
             }
             if (-not $seen) { throw "no code after $([int]$watch.Elapsed.TotalSeconds) s; $(($streams.GetEnumerator() | ForEach-Object { "$($_.Key) '$($_.Value)'" }) -join ', '), errors '$($shell.Streams.Error)', ended '$ended'" }
-            "in the $seen stream; Stop took $($stopTime.ToString('N1')) s"
+            "in the $seen stream after $($shownAfter.ToString('N1')) s; Stop ended the wait in $($stopTime.ToString('N1')) s"
         }
         finally { [Console]::SetOut($original) }
     }
