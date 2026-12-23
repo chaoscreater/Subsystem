@@ -18,6 +18,7 @@ $script:BuiltInModules = @(
     @{ Name = 'Microsoft.PowerShell.Management'; Library = 'Microsoft.PowerShell.Commands.Management'; Guid = 'eefcb906-b326-4e99-9f54-8b4bb6ef3c6d' }
     @{ Name = 'Microsoft.PowerShell.Utility'; Library = 'Microsoft.PowerShell.Commands.Utility'; Guid = '1da87e53-152b-403e-98dc-74d7b4d63d59' }
     @{ Name = 'Microsoft.PowerShell.Security'; Library = 'Microsoft.PowerShell.Security'; Guid = 'a94c8c7e-9810-47c0-b8af-65089c13a35a' }
+    @{ Name = 'Microsoft.PowerShell.Host'; Library = 'Microsoft.PowerShell.ConsoleHost'; Guid = '56d66100-99a0-4ffc-a12d-eee9a6718aef' }
 )
 # Raise when the manifest text changes, so installed apps rewrite theirs.
 $script:ManifestFormat = 1

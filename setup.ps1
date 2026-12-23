@@ -697,7 +697,7 @@ $script:KeepPackageCache = -not $DeletePackages -and $Packages -eq 'Folder'
 # any of them fails verification before a single byte is parsed.
 $script:RepositoryLibBaseUrl = 'https://raw.githubusercontent.com/MansfieldPlumbing/Pwsh/aed2f8a8e7aa45dac58d5596d4eecea704efc590/lib/'
 $script:LibRootManifestPath = 'manifest.json'
-$script:LibRootManifestSha256 = 'FE9070A9DF882337CCABBF4939B2B4222BAF8103C7B2C8AA2EB6AB915BAD9261'
+$script:LibRootManifestSha256 = '619DAA1F4B14ADA01C0ECAF17B245832353ACA10F8CB46829DBD172BEE79649A'
 $script:LibSourceManifest = $null
 
 function Get-LibFileBytes {
@@ -1634,20 +1634,14 @@ function Invoke-InspectionStep {
     $script:BuildContext.PayloadCandidates = $candidates
 }
 
-function Get-RuntimeFacadeNames {
-    # The runtime pack's facades: images that define no type of their own (only
-    # <Module>) and forward at least one. Sorted, so the payload order is stable.
+function Get-RuntimeLibraryNames {
+    # Every managed library in the runtime pack, facades included. Sorted, so
+    # the payload order is stable.
     $names = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($candidate in $script:BuildContext.PayloadCandidates) {
         if ($candidate.ReferenceOnly -or $candidate.PackageId -notlike 'Microsoft.NETCore.App.Runtime.*') { continue }
         if ((Get-PayloadCandidateRank -Candidate $candidate) -gt 1) { continue }
-        $pe = [Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new([byte[]]$candidate.Bytes, $false))
-        try {
-            if (-not $pe.HasMetadata) { continue }
-            $metadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
-            if ($metadata.TypeDefinitions.Count -le 1 -and $metadata.ExportedTypes.Count -gt 0) { [void]$names.Add($candidate.Name) }
-        }
-        finally { $pe.Dispose() }
+        [void]$names.Add($candidate.Name)
     }
     @($names)
 }
@@ -3529,16 +3523,17 @@ function Invoke-SelectionStep {
     $manifest = @(Get-MinimalAssemblyManifest)
     if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
     if ($SurfacePath) { $manifest += 'Pwsh.Surface.dll' }
-    # The console installs modules from the PowerShell Gallery (docs/modules.md).
-    # Libraries built for .NET Standard or .NET Framework name the .NET facades
-    # (mscorlib, System.Runtime.Extensions, System.Threading.Tasks.Extensions,
-    # ...), which hold no code and only forward types to assemblies already in
-    # the payload. A console build carries every facade the runtime pack ships,
-    # so those names resolve as they do on a PC. Profile builds stay minimal.
-    $facades = @()
+    # The console installs modules from the PowerShell Gallery (docs/modules.md),
+    # and a module may use any library a PC's .NET has: the whole runtime pack,
+    # including the facades (mscorlib, System.Runtime.Extensions, ...) that
+    # libraries built for .NET Standard or .NET Framework name. PowerShell's
+    # default session, which [powershell]::Create() opens, also reads the
+    # ConsoleHost library for Start-Transcript and Stop-Transcript and does not
+    # open without it. Console builds carry both. Profile builds stay minimal.
+    $added = @()
     if ($Startup -eq 'ConsoleHost') {
-        $facades = @(Get-RuntimeFacadeNames | Where-Object { $manifest -notcontains $_ })
-        $manifest += $facades
+        $added = @(@(Get-RuntimeLibraryNames) + 'Microsoft.PowerShell.ConsoleHost.dll' | Where-Object { $manifest -notcontains $_ })
+        $manifest += $added
     }
     Add-GeneratedAssemblyCandidates
 
@@ -3618,10 +3613,10 @@ function Invoke-SelectionStep {
     }
 
     $script:BuildContext.SelectedAssemblies = $selected
-    if ($facades.Count) {
-        $facadeBytes = 0
-        foreach ($name in $facades) { $facadeBytes += ([byte[]]$selected[$name].Bytes).Length }
-        Write-Host ('[PASS] Console build: {0} .NET facades added for gallery modules ({1:N0} KB IL).' -f $facades.Count, ($facadeBytes / 1KB)) -ForegroundColor Green
+    if ($added.Count) {
+        $addedBytes = 0
+        foreach ($name in $added) { $addedBytes += ([byte[]]$selected[$name].Bytes).Length }
+        Write-Host ('[PASS] Console build: {0} more libraries added for gallery modules ({1:N0} KB IL).' -f $added.Count, ($addedBytes / 1KB)) -ForegroundColor Green
     }
     Write-Host "[PASS] Step 4 complete: $($selected.Count) ordered runtime assemblies selected in memory; $converted ReadyToRun images re-emitted IL-only; reference-only images and Probe.r2r.dll rejected." -ForegroundColor Green
 }

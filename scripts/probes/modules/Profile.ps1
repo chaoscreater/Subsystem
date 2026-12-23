@@ -112,6 +112,8 @@ function Test-Refused([scriptblock] $Request, [string] $Pattern) {
     throw 'made-up credentials were accepted'
 }
 $tokenRefused = 'InvalidAuthenticationToken|access token is invalid|JWT is not well formed|Unauthorized|\b401\b'
+# Azure Resource Manager may look for the made-up subscription first.
+$armRefused = "$tokenRefused|subscription '[-0-9a-f]+' could not be found"
 # Shaped like an access token, so clients read it, but unsigned and made up.
 $madeUpToken = (@('{"alg":"none","typ":"JWT"}'
         '{"aud":"https://example.invalid","iss":"https://example.invalid/","tid":"00000000-0000-0000-0000-00000000c1a1","appid":"00000000-0000-0000-0000-00000000c1a0","upn":"probe@example.com","scp":"User.Read","iat":1700000000,"nbf":1700000000,"exp":4000000000}'
@@ -206,9 +208,9 @@ if ([IO.File]::Exists($stageMarker)) {
         Import-AzContext -AzureContext $azProfile -ErrorAction Stop | Out-Null
         (Get-AzContext).Account.Type
     }
-    Test-AzStep 'Az.Resources reaches Azure Resource Manager' { Test-Refused { Get-AzResourceGroup -ErrorAction Stop } $tokenRefused }
+    Test-AzStep 'Az.Resources reaches Azure Resource Manager' { Test-Refused { Get-AzResourceGroup -ErrorAction Stop } $armRefused }
     Test-AzStep 'Az.Resources reaches Microsoft Graph' { Test-Refused { Get-AzADUser -First 1 -ErrorAction Stop } $tokenRefused }
-    Test-AzStep 'Az.Compute reaches Azure Resource Manager' { Test-Refused { Get-AzVM -ErrorAction Stop } $tokenRefused }
+    Test-AzStep 'Az.Compute reaches Azure Resource Manager' { Test-Refused { Get-AzVM -ErrorAction Stop } $armRefused }
     Test-AzStep 'Az device code sign-in starts' {
         Test-Refused { Connect-AzAccount -UseDeviceAuthentication -Tenant '00000000-0000-0000-0000-00000000c1a1' -ErrorAction Stop -WarningAction SilentlyContinue } 'AADSTS\d+'
     }
@@ -301,8 +303,10 @@ if ([IO.File]::Exists($stageMarker)) {
                 foreach ($stream in $streams.GetEnumerator()) { if ($stream.Value -match 'https://\S*(devicelogin|/device)\S*') { $seen = $stream.Key; break } }
                 if ($pending.IsCompleted) { break }
             }
-            [void]$shell.BeginStop($null, $null)
-            if (-not $seen) { throw "no code after $([int]$watch.Elapsed.TotalSeconds) s; $(($streams.GetEnumerator() | ForEach-Object { "$($_.Key) '$($_.Value)'" }) -join ', '), errors '$($shell.Streams.Error)'" }
+            $ended = ''
+            if (-not $seen -and $pending.IsCompleted) { try { [void]$shell.EndInvoke($pending) } catch { $ended = Get-ProbeErrorText $_ } }
+            else { [void]$shell.BeginStop($null, $null) }
+            if (-not $seen) { throw "no code after $([int]$watch.Elapsed.TotalSeconds) s; $(($streams.GetEnumerator() | ForEach-Object { "$($_.Key) '$($_.Value)'" }) -join ', '), errors '$($shell.Streams.Error)', ended '$ended'" }
             if ($seen -eq 'console text') { throw 'the code is written to the process console, which the app does not show' }
             "in the $seen stream"
         }
@@ -359,13 +363,13 @@ Test-Step 'Load a binary module from the module folder' {
 Test-Step 'Built-in module manifests are in place' {
     $root = Join-Path $PSHOME 'Modules'
     if ("$env:PSModulePath".Split([IO.Path]::PathSeparator) -cnotcontains $root) { throw "$root is not on PSModulePath $env:PSModulePath" }
-    $listed = foreach ($name in 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
+    $listed = foreach ($name in 'Microsoft.PowerShell.Host', 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
         $file = [IO.Path]::Combine($root, $name, "$name.psd1")
         if (-not [IO.File]::Exists($file)) { throw "$file missing" }
         $manifest = Import-PowerShellDataFile $file
         # Every command this session has from the library is in the manifest.
         $library = $manifest.NestedModules[0] -replace '\.dll$'
-        $absent = @(Get-Command -CommandType Cmdlet | Where-Object { $_.ImplementingType.Assembly.GetName().Name -eq $library -and $_.Name -notin $manifest.CmdletsToExport })
+        $absent = @(Get-Command -CommandType Cmdlet | Where-Object { $_.ImplementingType -and $_.ImplementingType.Assembly.GetName().Name -eq $library -and $_.Name -notin $manifest.CmdletsToExport })
         if ($absent) { throw "$name lacks $($absent.Name -join ', ')" }
         "$name $(@($manifest.CmdletsToExport).Count)"
     }
@@ -410,7 +414,7 @@ Test-Step 'Thread jobs have commands, files and installed modules' {
 Test-Step 'ForEach-Object -Parallel runs' {
     $factor = 10
     $elapsed = Measure-Command {
-        $results = @(1..8 | ForEach-Object -Parallel { Start-Sleep -Milliseconds 500; Write-Output ($_ * $using:factor) } -ThrottleLimit 4 -ErrorAction Stop | Sort-Object)
+        $results = @(1..8 | ForEach-Object -Parallel { Start-Sleep -Milliseconds 500; Write-Output ($_ * $using:factor) } -ThrottleLimit 4 | Sort-Object)
     }
     if (($results -join ',') -cne '10,20,30,40,50,60,70,80') { throw "got '$($results -join ',')'" }
     '8 items of 0.5 s, 4 at a time, in {0:N1} s' -f $elapsed.TotalSeconds
@@ -422,6 +426,15 @@ Test-Step 'ForEach-Object -Parallel -AsJob runs' {
     if (($results -join ',') -cne 'Year,Year,Year,Year') { throw "got '$($results -join ',')'" }
     "$($results.Count) results"
 }
+# Whether this console can record a transcript is up to its host: reported.
+try {
+    $transcript = Join-Path $env:TMPDIR 'module-probe-transcript.txt'
+    Start-Transcript -Path $transcript -ErrorAction Stop | Out-Null
+    Stop-Transcript -ErrorAction Stop | Out-Null
+    Out-Probe "INFO Start-Transcript works: $([IO.File]::Exists($transcript))"
+    [IO.File]::Delete($transcript)
+}
+catch { Out-Probe "INFO Start-Transcript: $(Get-ProbeErrorText $_)" }
 Test-Step 'Run a script module command' {
     $text = (Write-Color -Text 'probe ', 'text' -Color Green, Yellow -ErrorAction Stop 6>&1 | ForEach-Object { "$_" }) -join ''
     "'$($text.Trim())'"

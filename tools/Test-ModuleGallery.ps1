@@ -112,7 +112,7 @@ try {
     Import-Module (Join-Path $bundle 'BuiltInModules.psm1') -Force
     Assert-Case 'built-in manifests written' (Update-BuiltInModule -Path $builtInRoot) $true
     Assert-Case 'built-in manifests kept' (Update-BuiltInModule -Path $builtInRoot) $false
-    foreach ($name in 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
+    foreach ($name in 'Microsoft.PowerShell.Host', 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
         $file = [IO.Path]::Combine($builtInRoot, $name, "$name.psd1")
         $own = Import-PowerShellDataFile ([IO.Path]::Combine($PSHOME, 'Modules', $name, "$name.psd1"))
         $written = Import-PowerShellDataFile $file
