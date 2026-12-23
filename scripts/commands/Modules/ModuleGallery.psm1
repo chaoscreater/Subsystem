@@ -707,6 +707,15 @@ function Find-GalleryModule {
     }
 }
 
+function Enable-AzSignInSaving {
+    # Az cannot save a sign-in on Android: AzContextAutosave.psm1, beside this
+    # file, does it (docs/modules.md). Start it in the session that installed
+    # Az.Accounts; new sessions load it from ShellFunctions.ps1.
+    if (-not [OperatingSystem]::IsAndroid() -or (Get-Module AzContextAutosave)) { return }
+    $path = [IO.Path]::Combine($PSScriptRoot, 'AzContextAutosave.psm1')
+    if ([IO.File]::Exists($path)) { Import-Module $path -Global }
+}
+
 function Install-GalleryModule {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Low')]
     param(
@@ -756,6 +765,7 @@ function Install-GalleryModule {
                     $installed = Install-OneGalleryPackage -Package $item -Root $root -Force:($Force -and $isTarget)
                     if ($PassThru) { $installed }
                 }
+                if (@($plan.Name) -contains 'Az.Accounts') { Enable-AzSignInSaving }
             }
             catch { $PSCmdlet.WriteError($_) }
         }

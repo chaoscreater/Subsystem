@@ -163,6 +163,103 @@ try {
             $job = Start-Job { param($p) $env:PSModulePath = $p; Import-Module Az.Accounts -ErrorAction Stop; (Get-Command -Module Az.Accounts).Count } -ArgumentList $env:PSModulePath
             $count = $job | Receive-Job -Wait -AutoRemoveJob -ErrorAction SilentlyContinue
             Assert-Case 'Az.Accounts imports on this PC' ([int]$count -gt 20) $true
+
+            # AzContextAutosave.psm1, which saves Az sign-ins on Android, run
+            # against the real Az.Accounts in separate processes: each job is a
+            # new PowerShell session, as after an app restart. Az is put in
+            # Process mode first (contexts and tokens in memory), as on Android.
+            $keeper = Join-Path $bundle 'AzContextAutosave.psm1'
+            $signIn = Join-Path $work 'signin'
+            $azHome = Join-Path $work 'home'
+            [void][IO.Directory]::CreateDirectory($azHome)
+            $saved = Join-Path $signIn 'AzureRmContext.json'
+            function Invoke-AzSession([scriptblock] $Body) {
+                $prelude = {
+                    param($modulePath, $azHome, $keeper, $signIn)
+                    $env:PSModulePath = $modulePath; $env:HOME = $azHome
+                    function Get-TokenProvider {
+                        $provider = $null
+                        [void][Microsoft.Azure.Commands.Common.Authentication.AzureSession]::Instance.TryGetComponent[Microsoft.Azure.Commands.Common.Authentication.PowerShellTokenCacheProvider]('PowerShellTokenCacheProviderKey', [ref]$provider)
+                        $provider
+                    }
+                    function Invoke-AfterCommand { foreach ($hook in @($global:ConsoleAfterCommand)) { & $hook } }
+                }
+                $job = Start-Job -ScriptBlock ([scriptblock]::Create("$prelude`n$Body")) -ArgumentList $env:PSModulePath, $azHome, $keeper, $signIn
+                $job | Receive-Job -Wait -AutoRemoveJob -ErrorAction SilentlyContinue -ErrorVariable jobErrors
+                foreach ($e in $jobErrors) { Write-Host "  job error: $e" }
+            }
+            Invoke-AzSession { Import-Module Az.Accounts -ErrorAction Stop; Az.Accounts\Disable-AzContextAutosave -Scope CurrentUser | Out-Null } | Out-Null
+            $first = Invoke-AzSession {
+                Import-Module $keeper -ArgumentList $signIn
+                $before = @(Get-AzContext -ListAvailable).Count
+                # A signed-in context and token cache, as Connect-AzAccount leaves them.
+                $a = 'Microsoft.Azure.Commands.Common.Authentication.Abstractions'
+                $account = New-Object "$a.AzureAccount" -Property @{ Id = 'probe@example.com'; Type = 'User' }
+                $tenant = New-Object "$a.AzureTenant" -Property @{ Id = '00000000-0000-0000-0000-00000000c1a1' }
+                $subscription = New-Object "$a.AzureSubscription" -Property @{ Id = '00000000-0000-0000-0000-00000000c1a2'; Name = 'Probe'; State = 'Enabled' }
+                $environment = [Microsoft.Azure.Commands.Common.Authentication.Abstractions.AzureEnvironment]::PublicEnvironments['AzureCloud']
+                $context = New-Object "$a.AzureContext" -ArgumentList $subscription, $account, $environment, $tenant
+                $profile = [Microsoft.Azure.Commands.Common.Authentication.Models.AzureRmProfile]::new()
+                [void]$profile.TrySetDefaultContext('Probe', $context)
+                Import-AzContext -AzureContext $profile | Out-Null
+                $provider = Get-TokenProvider
+                $provider.UpdateTokenDataWithoutFlush([Text.Encoding]::UTF8.GetBytes('{"probe":"c1a3"}'))
+                $provider.FlushTokenData()
+                $elapsed = Measure-Command { $problems = @(Invoke-AfterCommand) }
+                $file = Join-Path $signIn 'AzureRmContext.json'
+                [pscustomobject]@{
+                    Before = $before; Provider = $provider.GetType().Name; Problems = $problems -join ' | '
+                    Saved = [IO.File]::Exists($file); FileMode = if ([IO.File]::Exists($file)) { "$([IO.File]::GetUnixFileMode($file))" }
+                    Milliseconds = [int]$elapsed.TotalMilliseconds
+                }
+            }
+            Assert-Case 'sign-in saving: nothing saved yet' $first.Before 0
+            Assert-Case 'sign-in saving: Az keeps tokens in memory' $first.Provider 'InMemoryTokenCacheProvider'
+            Assert-Case 'sign-in saving: saved without problems' $first.Problems ''
+            Assert-Case 'sign-in saving: file written' $first.Saved $true
+            Assert-Case 'sign-in saving: file private' $first.FileMode 'UserRead, UserWrite'
+            Write-Host "  Saving the Az sign-in took $($first.Milliseconds) ms."
+            $second = Invoke-AzSession {
+                Import-Module $keeper -ArgumentList $signIn
+                $context = Get-AzContext
+                $tokens = [Text.Encoding]::UTF8.GetString((Get-TokenProvider).ReadTokenData())
+                $setting = Get-AzContextAutosaveSetting
+                $command = (Get-Command Get-AzContextAutosaveSetting).CommandType
+                Clear-AzContext -Scope Process -Force
+                $problems = @(Invoke-AfterCommand)
+                $file = Join-Path $signIn 'AzureRmContext.json'
+                [pscustomobject]@{
+                    Account = $context.Account.Id; Subscription = $context.Subscription.Id; Tokens = $tokens
+                    Mode = $setting.Mode; Directory = $setting.ContextDirectory; Command = "$command"
+                    KeptAfterClear = [IO.File]::Exists($file); Problems = $problems -join ' | '
+                }
+            }
+            Assert-Case 'sign-in restored: account' $second.Account 'probe@example.com'
+            Assert-Case 'sign-in restored: subscription' $second.Subscription '00000000-0000-0000-0000-00000000c1a2'
+            Assert-Case 'sign-in restored: token cache' $second.Tokens '{"probe":"c1a3"}'
+            Assert-Case 'Get-AzContextAutosaveSetting is the app''s' $second.Command 'Function'
+            Assert-Case 'Get-AzContextAutosaveSetting mode' $second.Mode 'CurrentUser'
+            Assert-Case 'Get-AzContextAutosaveSetting folder' $second.Directory $signIn
+            Assert-Case 'Clear-AzContext deletes the saved sign-in' $second.KeptAfterClear $false
+            Assert-Case 'Clear-AzContext: no problems' $second.Problems ''
+            [IO.File]::WriteAllText($saved, 'not json')
+            $third = Invoke-AzSession {
+                Import-Module $keeper -ArgumentList $signIn
+                $context = Get-AzContext
+                $warned = @(Invoke-AfterCommand) -join ' | '
+                $off = Disable-AzContextAutosave
+                $offFile = [IO.File]::Exists((Join-Path $signIn 'autosave-off'))
+                $on = Enable-AzContextAutosave
+                [pscustomobject]@{
+                    Context = "$($context.Account.Id)"; Warning = "$warned"; Deleted = -not [IO.File]::Exists((Join-Path $signIn 'AzureRmContext.json'))
+                    Off = $off.Mode; OffFile = $offFile; On = $on.Mode; OnFile = [IO.File]::Exists((Join-Path $signIn 'autosave-off'))
+                }
+            }
+            Assert-Case 'a damaged saved sign-in is deleted' $third.Deleted $true
+            Assert-Case 'a damaged saved sign-in gives a warning' ($third.Warning -like '*could not be loaded*') $true
+            Assert-Case 'a damaged saved sign-in leaves no context' $third.Context ''
+            Assert-Case 'Disable-AzContextAutosave' "$($third.Off) $($third.OffFile)" 'Process True'
+            Assert-Case 'Enable-AzContextAutosave' "$($third.On) $($third.OnFile)" 'CurrentUser False'
         }
     }
 }

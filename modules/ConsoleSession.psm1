@@ -374,7 +374,25 @@ function Receive-ConsoleSubmission {
         $Session.Progress.Clear()
         if ($Session.Closing) { Close-ConsoleSession $Session }
     }
+    if (-not $Session.Closing) { Invoke-ConsoleAfterCommand $Session $Model }
     $true
+}
+
+# Code in a session that must run after every command, such as saving an Az
+# sign-in (AzContextAutosave.psm1), adds a script block to the session's
+# global $ConsoleAfterCommand list. Text a hook returns shows as a warning.
+# Runs before the prompt comes back, so a hook should take milliseconds.
+function Invoke-ConsoleAfterCommand($Session, $Model) {
+    if (-not $Session.Runspace -or -not $Session.Runspace.SessionStateProxy.GetVariable('ConsoleAfterCommand')) { return }
+    $pipeline = [powershell]::Create($Session.Runspace)
+    try {
+        [void]$pipeline.AddScript('foreach ($hook in @($global:ConsoleAfterCommand)) { & $hook }', $false)
+        foreach ($line in $pipeline.Invoke()) { $Model.Write('Warning', "$line`n") }
+        foreach ($record in $pipeline.Streams.Warning.ReadAll()) { $Model.Write('Warning', "$($record.Message)`n") }
+        foreach ($record in $pipeline.Streams.Error.ReadAll()) { $Model.Write('Error', "$record`n") }
+    }
+    catch { $Model.Write('Warning', "$($_.Exception.Message)`n") }
+    finally { $pipeline.Dispose() }
 }
 
 Export-ModuleMember -Function Open-SurfaceTab, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,

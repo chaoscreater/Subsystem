@@ -63,7 +63,14 @@ if ($env:XDG_DATA_HOME) {
     if ($modulePaths -cnotcontains $moduleRoot) {
         $env:PSModulePath=(@($moduleRoot)+$modulePaths) -join [IO.Path]::PathSeparator
     }
-    Remove-Variable moduleRoot,modulePaths
+    # Az cannot save a sign-in on Android; AzContextAutosave.psm1 does it for
+    # Az (docs/modules.md). Loaded only once Az.Accounts is installed.
+    $azAutosave=[IO.Path]::Combine($PSScriptRoot,'AzContextAutosave.psm1')
+    if ([OperatingSystem]::IsAndroid() -and [IO.File]::Exists($azAutosave) -and
+        [IO.Directory]::Exists([IO.Path]::Combine($moduleRoot,'Az.Accounts'))) {
+        Import-Module $azAutosave -Global
+    }
+    Remove-Variable moduleRoot,modulePaths,azAutosave
 }
 function global:cd.. { Set-Location .. }
 function global:cd... { Set-Location ../.. }
