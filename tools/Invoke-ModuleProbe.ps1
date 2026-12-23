@@ -18,7 +18,7 @@ param(
     [Parameter(Mandatory)][string] $Apk,
     [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$')][string] $Package,
     [string] $LogDirectory = (Join-Path ([IO.Path]::GetTempPath()) 'module-probe'),
-    [ValidateRange(60, 3600)][int] $TimeoutSeconds = 1500,
+    [ValidateRange(60, 3600)][int] $TimeoutSeconds = 2700,
     [string] $Adb
 )
 $ErrorActionPreference = 'Stop'

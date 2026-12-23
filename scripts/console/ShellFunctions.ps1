@@ -53,6 +53,43 @@ function global:Set-WorkspaceLocation {
 $cdAlias=Get-Item -LiteralPath Alias:cd -ErrorAction Ignore
 if ($cdAlias) { Set-Alias cd Set-WorkspaceLocation -Option $cdAlias.Options -Scope Global -Force }
 else { Set-Alias cd Set-WorkspaceLocation -Scope Global }
+# Runspaces the console does not prepare itself (Start-ThreadJob, ForEach-Object
+# -Parallel) find PowerShell's own commands through manifests in $PSHOME/Modules,
+# which the APK cannot carry. BuiltInModules.psm1 writes them; once per process.
+$builtInModules=[IO.Path]::Combine($PSScriptRoot,'BuiltInModules.psm1')
+if ([OperatingSystem]::IsAndroid() -and [IO.File]::Exists($builtInModules) -and ![AppContext]::GetData('Pwsh.BuiltInModules')) {
+    try {
+        Import-Module $builtInModules -ErrorAction Stop
+        [void](Update-BuiltInModule)
+        Remove-Module BuiltInModules
+        [AppContext]::SetData('Pwsh.BuiltInModules',$true)
+    }
+    catch {
+        # The tab still works; say what will not, once, after its first command.
+        if ($null -eq $global:ConsoleAfterCommand) { $global:ConsoleAfterCommand=[Collections.Generic.List[scriptblock]]::new() }
+        $notice=@{ Text="Start-ThreadJob and ForEach-Object -Parallel may lack basic commands: $($_.Exception.Message)" }
+        $notice.Hook={ [void]$global:ConsoleAfterCommand.Remove($notice.Hook); $notice.Text }.GetNewClosure()
+        $global:ConsoleAfterCommand.Add($notice.Hook)
+    }
+}
+Remove-Variable builtInModules
+# A module that depends on PowerShellGet (ExchangeOnlineManagement does) brings
+# commands with the same names as the app's installer, and an imported function
+# comes before a script on PATH. PowerShellGet's Install-Module does not know
+# about libraries the app already has (docs/modules.md). Aliases come first.
+foreach ($name in 'Find-Module','Get-InstalledModule','Install-Module','Uninstall-Module','Update-Module') {
+    $command=[IO.Path]::Combine($PSScriptRoot,"$name.ps1")
+    if ([IO.File]::Exists($command)) { Set-Alias -Name $name -Value $command -Scope Global }
+}
+# Microsoft Graph cannot save sign-ins or open a browser on Android: its
+# libraries support Windows, macOS and Linux only, and Connect-MgGraph fails.
+# Keep its sign-in in memory and use a code by default (docs/modules.md).
+if ([OperatingSystem]::IsAndroid() -and $null -ne $global:PSDefaultParameterValues) {
+    foreach ($default in @{ 'Connect-MgGraph:ContextScope'='Process'; 'Connect-MgGraph:UseDeviceCode'=$true }.GetEnumerator()) {
+        if (!$global:PSDefaultParameterValues.Contains($default.Key)) { $global:PSDefaultParameterValues[$default.Key]=$default.Value }
+    }
+}
+Remove-Variable name,command,default,notice -ErrorAction Ignore
 # Modules from Install-Module live in the user module folder under
 # XDG_DATA_HOME (docs/modules.md). Keep it on PSModulePath in every session so
 # Import-Module and command auto-loading find them after a restart.

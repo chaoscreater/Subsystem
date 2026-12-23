@@ -5,7 +5,9 @@
 # beside this file, one line each: PASS, FAIL or INFO, then DONE <failures>.
 # Two stages: the first ends with RESTART <failures> and leaves
 # module-probe-stage2 behind; the runner waits for the console to save the Az
-# sign-in, restarts the app, and the second stage checks the sign-in came back.
+# sign-in, restarts the app, and the second stage checks the sign-in came back
+# and then tests larger modules (Az.Resources, Az.Compute, Microsoft Graph,
+# Exchange Online).
 $logPath = Join-Path $PSScriptRoot 'module-probe.log'
 $probeFailures = 0
 function Out-Probe([string] $Line) { [IO.File]::AppendAllText($logPath, $Line + "`n") }
@@ -98,6 +100,22 @@ $signInProbe = {
         "rejected as expected: $($Matches[0])"
     }
 }
+function Test-Refused([scriptblock] $Request, [string] $Pattern) {
+    # Runs a request made with made-up credentials and expects the service's
+    # own refusal; anything else is thrown for the step to report.
+    try { $null = & $Request }
+    catch {
+        $text = "$(Get-ProbeErrorText $_) $($_.ErrorDetails)"
+        if ($text -match $Pattern) { return "refused as expected: $($Matches[0])" }
+        throw $text
+    }
+    throw 'made-up credentials were accepted'
+}
+$tokenRefused = 'InvalidAuthenticationToken|access token is invalid|JWT is not well formed|Unauthorized|\b401\b'
+# Shaped like an access token, so clients read it, but unsigned and made up.
+$madeUpToken = (@('{"alg":"none","typ":"JWT"}'
+        '{"aud":"https://example.invalid","iss":"https://example.invalid/","tid":"00000000-0000-0000-0000-00000000c1a1","appid":"00000000-0000-0000-0000-00000000c1a0","upn":"probe@example.com","scp":"User.Read","iat":1700000000,"nbf":1700000000,"exp":4000000000}'
+        'probe') | ForEach-Object { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_)).TrimEnd('=').Replace('+', '-').Replace('/', '_') }) -join '.'
 $stageMarker = Join-Path $PSScriptRoot 'module-probe-stage2'
 if ([IO.File]::Exists($stageMarker)) {
     # Stage 2, in a new app process: the Az sign-in from stage 1 is back.
@@ -155,6 +173,141 @@ if ([IO.File]::Exists($stageMarker)) {
         if ([IO.File]::Exists($file)) { throw 'saved sign-in kept' }
         'deleted'
     }
+
+    # Further modules. No real account is available, so each service is asked
+    # with made-up credentials: its own refusal proves the module loaded, built
+    # the request, reached the service and read the answer.
+    Test-AzStep 'Install Az.Resources and Az.Compute' {
+        Install-Module Az.Resources, Az.Compute -AcceptLicense -Force -ErrorAction Stop | Out-Null
+        (Get-InstalledModule Az.* -ErrorAction Stop | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', '
+    }
+    foreach ($moduleName in 'Az.Resources', 'Az.Compute') {
+        Test-AzStep "Import $moduleName" {
+            Import-Module $moduleName -ErrorAction Stop -WarningVariable importWarnings -WarningAction SilentlyContinue
+            "$(@(Get-Command -Module $moduleName).Count) commands$(if ($importWarnings) { "; warnings: $($importWarnings -join ' | ')" })"
+        }
+    }
+    Test-AzStep 'Az.Compute builds a VM configuration' {
+        $vm = New-AzVMConfig -VMName 'probe' -VMSize 'Standard_B2s' -ErrorAction Stop |
+            Set-AzVMOSDisk -Name 'probe-os' -CreateOption FromImage -ErrorAction Stop
+        if ($vm.Name -ne 'probe' -or $vm.StorageProfile.OsDisk.Name -ne 'probe-os') { throw "got $($vm | ConvertTo-Json -Depth 3 -Compress)" }
+        "$($vm.Name), $($vm.HardwareProfile.VmSize)"
+    }
+    Test-AzStep 'Context with a made-up access token' {
+        $a = 'Microsoft.Azure.Commands.Common.Authentication.Abstractions'
+        $account = New-Object "$a.AzureAccount" -Property @{ Id = 'probe@example.com'; Type = 'AccessToken' }
+        foreach ($kind in 'AccessToken', 'GraphAccessToken', 'MicrosoftGraphAccessToken') { $account.ExtendedProperties[$kind] = $madeUpToken }
+        $tenant = New-Object "$a.AzureTenant" -Property @{ Id = '00000000-0000-0000-0000-00000000c1a1' }
+        $subscription = New-Object "$a.AzureSubscription" -Property @{ Id = '00000000-0000-0000-0000-00000000c1a2'; Name = 'Probe'; State = 'Enabled' }
+        $environment = [Microsoft.Azure.Commands.Common.Authentication.Abstractions.AzureEnvironment]::PublicEnvironments['AzureCloud']
+        $context = New-Object "$a.AzureContext" -ArgumentList $subscription, $account, $environment, $tenant
+        $azProfile = [Microsoft.Azure.Commands.Common.Authentication.Models.AzureRmProfile]::new()
+        [void]$azProfile.TrySetDefaultContext('Probe', $context)
+        Import-AzContext -AzureContext $azProfile -ErrorAction Stop | Out-Null
+        (Get-AzContext).Account.Type
+    }
+    Test-AzStep 'Az.Resources reaches Azure Resource Manager' { Test-Refused { Get-AzResourceGroup -ErrorAction Stop } $tokenRefused }
+    Test-AzStep 'Az.Resources reaches Microsoft Graph' { Test-Refused { Get-AzADUser -First 1 -ErrorAction Stop } $tokenRefused }
+    Test-AzStep 'Az.Compute reaches Azure Resource Manager' { Test-Refused { Get-AzVM -ErrorAction Stop } $tokenRefused }
+    Test-AzStep 'Az device code sign-in starts' {
+        Test-Refused { Connect-AzAccount -UseDeviceAuthentication -Tenant '00000000-0000-0000-0000-00000000c1a1' -ErrorAction Stop -WarningAction SilentlyContinue } 'AADSTS\d+'
+    }
+    Test-AzStep 'Az leaves nothing behind' {
+        Clear-AzContext -Scope Process -Force -ErrorAction Stop
+        $problems = @(Invoke-AfterCommand)
+        if ($problems) { throw ($problems -join ' | ') }
+        'cleared'
+    }
+
+    Test-AzStep 'Install Microsoft.Graph.Users' {
+        Install-Module Microsoft.Graph.Users -AcceptLicense -Force -ErrorAction Stop | Out-Null
+        (Get-InstalledModule Microsoft.Graph.* -ErrorAction Stop | ForEach-Object { "$($_.Name) $($_.Version), set aside: $(@($_.AppProvidedAssemblies.Name) -join ', ')" }) -join '; '
+    }
+    foreach ($moduleName in 'Microsoft.Graph.Authentication', 'Microsoft.Graph.Users') {
+        Test-AzStep "Import $moduleName" {
+            Import-Module $moduleName -ErrorAction Stop -WarningVariable importWarnings -WarningAction SilentlyContinue
+            "$(@(Get-Command -Module $moduleName).Count) commands$(if ($importWarnings) { "; warnings: $($importWarnings -join ' | ')" })"
+        }
+    }
+    Test-AzStep 'Find-MgGraphCommand works offline' {
+        $found = @(Find-MgGraphCommand -Command Get-MgUser -ErrorAction Stop)
+        if (-not $found) { throw 'nothing found' }
+        "$($found[0].Method) $($found[0].URI)"
+    }
+    Test-AzStep 'Graph app sign-in reaches Microsoft Entra ID' {
+        $credential = [pscredential]::new('00000000-0000-0000-0000-00000000c1a0', (ConvertTo-SecureString 'not-a-real-secret' -AsPlainText -Force))
+        Test-Refused { Connect-MgGraph -ClientSecretCredential $credential -TenantId '00000000-0000-0000-0000-00000000c1a1' -NoWelcome -ErrorAction Stop } 'AADSTS\d+'
+    }
+    Test-AzStep 'Graph sign-in with no options uses a device code' {
+        Test-Refused { Connect-MgGraph -TenantId '00000000-0000-0000-0000-00000000c1a1' -NoWelcome -ErrorAction Stop } 'AADSTS\d+'
+    }
+    # What the app's defaults for Connect-MgGraph avoid: reported, not counted.
+    try { Out-Probe "INFO Graph saving its sign-in itself: $(Test-Refused { Connect-MgGraph -UseDeviceCode -ContextScope CurrentUser -TenantId '00000000-0000-0000-0000-00000000c1a1' -NoWelcome -ErrorAction Stop } 'AADSTS\d+')" }
+    catch { Out-Probe "INFO Graph saving its sign-in itself: $(Get-ProbeErrorText $_)" }
+    Test-AzStep 'Get-MgUser reaches Microsoft Graph' {
+        Connect-MgGraph -AccessToken (ConvertTo-SecureString $madeUpToken -AsPlainText -Force) -NoWelcome -ErrorAction Stop -WarningVariable defaultWarnings -WarningAction SilentlyContinue
+        if ($defaultWarnings) { throw "warnings: $($defaultWarnings -join ' | ')" }
+        Test-Refused { Get-MgUser -Top 1 -ErrorAction Stop } $tokenRefused
+    }
+    Test-AzStep 'Disconnect-MgGraph' {
+        Disconnect-MgGraph -ErrorAction Stop | Out-Null
+        if (Get-MgContext) { throw 'still connected' }
+        'disconnected'
+    }
+
+    Test-AzStep 'Install ExchangeOnlineManagement' {
+        Install-Module ExchangeOnlineManagement -AcceptLicense -Force -ErrorAction Stop | Out-Null
+        (Get-InstalledModule ExchangeOnlineManagement, PowerShellGet, PackageManagement -ErrorAction Stop | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', '
+    }
+    Test-AzStep 'Import ExchangeOnlineManagement' {
+        Import-Module ExchangeOnlineManagement -ErrorAction Stop -WarningVariable importWarnings -WarningAction SilentlyContinue
+        "$(@(Get-Command -Module ExchangeOnlineManagement).Count) commands$(if ($importWarnings) { "; warnings: $($importWarnings -join ' | ')" })"
+    }
+    Test-AzStep "Install-Module is still the app's beside PowerShellGet" {
+        if (-not (Get-Module PowerShellGet)) { throw 'PowerShellGet was not imported' }
+        foreach ($name in 'Find-Module', 'Get-InstalledModule', 'Install-Module', 'Uninstall-Module', 'Update-Module') {
+            $command = Get-Command $name -ErrorAction Stop
+            $path = if ($command.CommandType -eq 'Alias') { $command.ResolvedCommand.Source } else { "$($command.CommandType) from $($command.Source)" }
+            if ($path -cne (Join-Path $env:PWSH_APP_SCRIPTS "$name.ps1")) { throw "$name is $path" }
+        }
+        "Find-Module gives $((Find-Module PSWriteColor -ErrorAction Stop).Version)"
+    }
+    Test-AzStep 'Exchange app sign-in reaches Microsoft Entra ID' {
+        $rsa = [Security.Cryptography.RSA]::Create(2048)
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=probe', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+        Test-Refused { Connect-ExchangeOnline -Certificate $certificate -AppId '00000000-0000-0000-0000-00000000c1a0' -Organization 'subsystem-probe-c1a1.invalid' -ShowBanner:$false -ErrorAction Stop } 'AADSTS\d+'
+    }
+    Test-AzStep 'Exchange Online refuses a made-up token' {
+        Test-Refused { Connect-ExchangeOnline -AccessToken $madeUpToken -Organization 'subsystem-probe-c1a1.invalid' -ShowBanner:$false -ErrorAction Stop } "$tokenRefused|UnAuthorized"
+    }
+    # The sign-in a phone user needs. Runs beside the probe, because it waits
+    # for the code to be entered; only the code's prompt is checked, then the
+    # app is stopped. Console text would not show in the app, so it is told apart.
+    Test-AzStep 'Exchange device code sign-in shows its code' {
+        $console = [IO.StringWriter]::new()
+        $original = [Console]::Out
+        [Console]::SetOut([IO.TextWriter]::Synchronized($console))
+        try {
+            $shell = [powershell]::Create()
+            [void]$shell.AddScript('Import-Module ExchangeOnlineManagement; Connect-ExchangeOnline -Device -ShowBanner:$false')
+            $output = [Management.Automation.PSDataCollection[psobject]]::new()
+            $pending = $shell.BeginInvoke([Management.Automation.PSDataCollection[psobject]]::new(), $output)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $seen = $null
+            while (-not $seen -and $watch.Elapsed.TotalSeconds -lt 120) {
+                Start-Sleep -Milliseconds 500
+                $streams = [ordered]@{ output = "$output"; information = "$($shell.Streams.Information)"; warning = "$($shell.Streams.Warning)"; 'console text' = $console.ToString() }
+                foreach ($stream in $streams.GetEnumerator()) { if ($stream.Value -match 'https://\S*(devicelogin|/device)\S*') { $seen = $stream.Key; break } }
+                if ($pending.IsCompleted) { break }
+            }
+            [void]$shell.BeginStop($null, $null)
+            if (-not $seen) { throw "no code after $([int]$watch.Elapsed.TotalSeconds) s; $(($streams.GetEnumerator() | ForEach-Object { "$($_.Key) '$($_.Value)'" }) -join ', '), errors '$($shell.Streams.Error)'" }
+            if ($seen -eq 'console text') { throw 'the code is written to the process console, which the app does not show' }
+            "in the $seen stream"
+        }
+        finally { [Console]::SetOut($original) }
+    }
     if ($onFirstChance) { [AppDomain]::CurrentDomain.remove_FirstChanceException($onFirstChance) }
     [IO.File]::Delete($stageMarker)
     Out-Probe "DONE $probeFailures"
@@ -167,6 +320,7 @@ Out-Probe "INFO IsAndroid $([OperatingSystem]::IsAndroid()), IsOSPlatform(Linux)
 
 Test-Step 'Install-Module resolves from the app scripts' {
     $c = Get-Command Install-Module -ErrorAction Stop
+    if ($c.CommandType -eq 'Alias') { $c = $c.ResolvedCommand }
     if ($c.CommandType -ne 'ExternalScript') { throw "resolved as $($c.CommandType)" }
     if ((Split-Path -Parent $c.Source) -ne [IO.Path]::TrimEndingDirectorySeparator($env:PWSH_APP_SCRIPTS)) { throw "resolved to $($c.Source)" }
     $c.Source
@@ -200,16 +354,78 @@ Test-Step 'Load a binary module from the module folder' {
     if ($command.CommandType -ne 'Cmdlet' -or -not $location.StartsWith($root)) { throw "$($command.CommandType) from '$location'" }
     "cmdlet from $location"
 }
-# Running a thread job also needs a second runspace on another thread, which
-# is a host capability rather than an installer one: reported, not counted.
-try {
-    $job = Start-ThreadJob { 6 * 7 }
-    $result = $job | Wait-Job -Timeout 60 | Receive-Job -ErrorVariable jobErrors -ErrorAction SilentlyContinue
-    $reason = if ($job.JobStateInfo.Reason) { $job.JobStateInfo.Reason.GetBaseException().Message } else { '' }
-    Out-Probe "INFO Start-ThreadJob: state $($job.State), result '$result', errors '$jobErrors', reason '$reason'"
-    $job | Remove-Job -Force
+# Commands that open their own runspaces find PowerShell's built-in commands
+# through the manifests the app writes (BuiltInModules.psm1).
+Test-Step 'Built-in module manifests are in place' {
+    $root = Join-Path $PSHOME 'Modules'
+    if ("$env:PSModulePath".Split([IO.Path]::PathSeparator) -cnotcontains $root) { throw "$root is not on PSModulePath $env:PSModulePath" }
+    $listed = foreach ($name in 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
+        $file = [IO.Path]::Combine($root, $name, "$name.psd1")
+        if (-not [IO.File]::Exists($file)) { throw "$file missing" }
+        $manifest = Import-PowerShellDataFile $file
+        # Every command this session has from the library is in the manifest.
+        $library = $manifest.NestedModules[0] -replace '\.dll$'
+        $absent = @(Get-Command -CommandType Cmdlet | Where-Object { $_.ImplementingType.Assembly.GetName().Name -eq $library -and $_.Name -notin $manifest.CmdletsToExport })
+        if ($absent) { throw "$name lacks $($absent.Name -join ', ')" }
+        "$name $(@($manifest.CmdletsToExport).Count)"
+    }
+    "$root ($($listed -join ', '))"
 }
-catch { Out-Probe "INFO Start-ThreadJob threw: $($_.Exception.GetBaseException().Message)" }
+Test-Step 'Built-in manifests are not rewritten' {
+    Import-Module (Join-Path $env:PWSH_APP_SCRIPTS 'BuiltInModules.psm1') -ErrorAction Stop
+    $elapsed = Measure-Command { $wrote = Update-BuiltInModule }
+    Remove-Module BuiltInModules
+    if ($wrote) { throw 'written again' }
+    '{0:N0} ms to check' -f $elapsed.TotalMilliseconds
+}
+Test-Step 'A plain new runspace has the basic commands' {
+    $shell = [powershell]::Create()
+    try {
+        [void]$shell.AddScript('Set-Location /; $s = ConvertTo-SecureString x -AsPlainText -Force; "{0} {1} {2}" -f (Get-Location).Path, $s.Length, (Get-Date).GetType().Name')
+        $elapsed = Measure-Command { $result = $shell.Invoke() }
+        if ($shell.Streams.Error.Count) { throw "$($shell.Streams.Error -join ' | ')" }
+        if ("$result" -cne '/ 1 DateTime') { throw "got '$result'" }
+        '{0:N0} ms' -f $elapsed.TotalMilliseconds
+    }
+    finally { $shell.Dispose() }
+}
+Test-Step 'Start-ThreadJob runs' {
+    $job = Start-ThreadJob { 6 * 7 }
+    $result = $job | Wait-Job -Timeout 60 | Receive-Job -ErrorAction Stop
+    if ($job.State -ne 'Completed' -or $result -ne 42) { throw "state $($job.State), result '$result', reason '$($job.JobStateInfo.Reason)'" }
+    $job | Remove-Job -Force
+    "$result"
+}
+Test-Step 'Thread jobs have commands, files and installed modules' {
+    $folder = (Get-Location).Path
+    $jobs = 1..3 | ForEach-Object { Start-ThreadJob { param($n) Import-Module PSWriteColor -ErrorAction Stop; [pscustomobject]@{ N = $n; Folder = (Get-Location).Path; Json = (@{ n = $n } | ConvertTo-Json -Compress); Color = [bool](Get-Command Write-Color); Installer = (Get-Command Install-Module).CommandType } } -ArgumentList $_ }
+    $results = @($jobs | Wait-Job -Timeout 120 | Receive-Job -ErrorAction Stop | Sort-Object N)
+    $jobs | Remove-Job -Force
+    if ($results.Count -ne 3) { throw "$($results.Count) results" }
+    foreach ($r in $results) {
+        if ($r.Folder -cne $folder -or $r.Json -cne "{`"n`":$($r.N)}" -or -not $r.Color) { throw "$($r | ConvertTo-Json -Compress), expected folder $folder" }
+    }
+    "3 jobs in $folder; Install-Module there is $($results[0].Installer)"
+}
+Test-Step 'ForEach-Object -Parallel runs' {
+    $factor = 10
+    $elapsed = Measure-Command {
+        $results = @(1..8 | ForEach-Object -Parallel { Start-Sleep -Milliseconds 500; Write-Output ($_ * $using:factor) } -ThrottleLimit 4 -ErrorAction Stop | Sort-Object)
+    }
+    if (($results -join ',') -cne '10,20,30,40,50,60,70,80') { throw "got '$($results -join ',')'" }
+    '8 items of 0.5 s, 4 at a time, in {0:N1} s' -f $elapsed.TotalSeconds
+}
+Test-Step 'ForEach-Object -Parallel -AsJob runs' {
+    $job = 1..4 | ForEach-Object -Parallel { (Get-Date).AddDays($_) | Get-Member -Name Year | ForEach-Object Name } -AsJob
+    $results = @($job | Wait-Job -Timeout 60 | Receive-Job -ErrorAction Stop)
+    $job | Remove-Job -Force
+    if (($results -join ',') -cne 'Year,Year,Year,Year') { throw "got '$($results -join ',')'" }
+    "$($results.Count) results"
+}
+Test-Step 'Run a script module command' {
+    $text = (Write-Color -Text 'probe ', 'text' -Color Green, Yellow -ErrorAction Stop 6>&1 | ForEach-Object { "$_" }) -join ''
+    "'$($text.Trim())'"
+}
 Test-Step 'Install Az.Accounts' {
     Install-Module Az.Accounts -AcceptLicense -Force -ErrorAction Stop | Out-Null
     (Get-InstalledModule Az.Accounts -ErrorAction Stop).Version

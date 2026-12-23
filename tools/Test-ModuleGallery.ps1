@@ -7,8 +7,9 @@ with PWSH_APP_SCRIPTS, and installs into a temporary module folder through
 PWSH_MODULE_ROOT, so nothing outside that folder changes. Every case runs; the
 exit code is the number of failed cases.
 
-Offline cases check version ordering, version ranges, the archive guard and
-that a PC never sets aside a module's copy of a runtime library.
+Offline cases check version ordering, version ranges, the archive guard, that
+a PC never sets aside a module's copy of a runtime library, and the manifests
+that give new runspaces the built-in commands.
 Online cases (skipped with -Offline) use the real PowerShell Gallery: search,
 install, import, dependency resolution, update, the dependency guard on
 uninstall, a tampered digest, -WhatIf, and Az.Accounts with Az.Resources.
@@ -103,6 +104,29 @@ try {
         Assert-Throws "entry '$evil' refused" { & $gallery { param($p, $d) Expand-GalleryPackage -Package $p -Destination $d } $evilPath (Join-Path $work 'evil-out') } '*outside the module folder*'
     }
     Assert-Case 'nothing written outside the folder' (Test-Path (Join-Path $work 'evil.txt')) $false
+
+    # Manifests that let new runspaces find the built-in commands on Android.
+    # They hold at least what PowerShell's own manifests list, are written once,
+    # and load their library by name, as no file lies beside them.
+    $builtInRoot = Join-Path $work 'built-in'
+    Import-Module (Join-Path $bundle 'BuiltInModules.psm1') -Force
+    Assert-Case 'built-in manifests written' (Update-BuiltInModule -Path $builtInRoot) $true
+    Assert-Case 'built-in manifests kept' (Update-BuiltInModule -Path $builtInRoot) $false
+    foreach ($name in 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'Microsoft.PowerShell.Utility') {
+        $file = [IO.Path]::Combine($builtInRoot, $name, "$name.psd1")
+        $own = Import-PowerShellDataFile ([IO.Path]::Combine($PSHOME, 'Modules', $name, "$name.psd1"))
+        $written = Import-PowerShellDataFile $file
+        Assert-Case "$name GUID" $written.GUID.ToLowerInvariant() $own.GUID.ToLowerInvariant()
+        Assert-Case "$name lists every command" (@($own.CmdletsToExport | Where-Object { $_ -notin $written.CmdletsToExport }) -join ',') ''
+        Assert-Case "$name lists every alias" (@($own.AliasesToExport | Where-Object { $_ -notin $written.AliasesToExport }) -join ',') ''
+        $shell = [powershell]::Create([Management.Automation.Runspaces.InitialSessionState]::CreateDefault2())
+        $loaded = $shell.AddScript('param($f) $m = Import-Module $f -PassThru -ErrorAction Stop; "$($m.Name) $($m.ExportedCmdlets.Count)"').AddArgument($file).Invoke()
+        Assert-Case "$name loads by library name" "$loaded" "$name $(@($written.CmdletsToExport).Count)"
+        $shell.Dispose()
+    }
+    [IO.File]::WriteAllText((Join-Path $builtInRoot '.built-in'), 'older')
+    Assert-Case 'built-in manifests replaced after an update' (Update-BuiltInModule -Path $builtInRoot) $true
+    Remove-Module BuiltInModules
 
     if (-not $Offline) {
         $root = $env:PWSH_MODULE_ROOT
