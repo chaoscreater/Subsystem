@@ -128,6 +128,20 @@ try {
     Assert-Case 'built-in manifests replaced after an update' (Update-BuiltInModule -Path $builtInRoot) $true
     Remove-Module BuiltInModules
 
+    # The list of the app's libraries, set only where .NET has none.
+    Import-Module (Join-Path $bundle 'AndroidRuntime.psm1') -Force
+    $listFile = Join-Path $work 'RuntimeLibraries.txt'
+    [IO.File]::WriteAllText($listFile, "System.Memory.dll`nNewtonsoft.Json.dll`n")
+    $published = [AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')
+    Assert-Case 'library list left alone on a PC' (Set-RuntimeLibraryList -Path $listFile) $false
+    try {
+        [AppContext]::SetData('TRUSTED_PLATFORM_ASSEMBLIES', $null)
+        Assert-Case 'library list set where missing' (Set-RuntimeLibraryList -Path $listFile) $true
+        Assert-Case 'library list content' ([AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')) ((@('System.Memory.dll', 'Newtonsoft.Json.dll') | ForEach-Object { [IO.Path]::Combine($PSHOME, $_) }) -join [IO.Path]::PathSeparator)
+    }
+    finally { [AppContext]::SetData('TRUSTED_PLATFORM_ASSEMBLIES', $published) }
+    Remove-Module AndroidRuntime
+
     if (-not $Offline) {
         $root = $env:PWSH_MODULE_ROOT
         $found = Find-Module PSWriteColor

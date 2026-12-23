@@ -322,6 +322,15 @@ function Stop-ConsoleSubmission {
     param($Session)
     if ($Session.Invocation -and -not $Session.Result.IsCompleted -and -not $Session.Stop) {
         $Session.Stop = $Session.Invocation.BeginStop($null, $null)
+        # Ctrl+C on a PC also raises Console.CancelKeyPress, and some commands
+        # end only through it: Exchange Online, waiting for a sign-in code.
+        # AndroidRuntime.psm1 supplies the delegate. Off this thread, which
+        # draws the console.
+        $cancel = [AppContext]::GetData('Pwsh.CancelKeyPress')
+        if ($cancel) {
+            $signal = [Runtime.InteropServices.PosixSignalContext]::new([Runtime.InteropServices.PosixSignal]::SIGINT)
+            [void][Threading.ThreadPool]::QueueUserWorkItem[Runtime.InteropServices.PosixSignalContext]($cancel, $signal, $false)
+        }
     }
 }
 

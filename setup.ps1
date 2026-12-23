@@ -697,7 +697,7 @@ $script:KeepPackageCache = -not $DeletePackages -and $Packages -eq 'Folder'
 # any of them fails verification before a single byte is parsed.
 $script:RepositoryLibBaseUrl = 'https://raw.githubusercontent.com/MansfieldPlumbing/Pwsh/aed2f8a8e7aa45dac58d5596d4eecea704efc590/lib/'
 $script:LibRootManifestPath = 'manifest.json'
-$script:LibRootManifestSha256 = '619DAA1F4B14ADA01C0ECAF17B245832353ACA10F8CB46829DBD172BEE79649A'
+$script:LibRootManifestSha256 = '69B596C9A3EDD3DC8008FE41414AC5799043062241919FF09ACCB7B483594841'
 $script:LibSourceManifest = $null
 
 function Get-LibFileBytes {
@@ -1741,6 +1741,9 @@ $script:PersistedMethods = [System.Collections.Generic.List[object]]::new()
 # -Startup ConsoleHost script assets, read once by Get-StartupScriptAssets.
 $script:StartupScriptAssets = $null
 $script:StockAppAssets = $null
+# Every library in a ConsoleHost build's assembly store, set by
+# Invoke-SelectionStep and shipped as RuntimeLibraries.txt (docs/modules.md).
+$script:StoreLibraryNames = $null
 
 # ==============================================================================
 # Expression kit
@@ -3529,11 +3532,17 @@ function Invoke-SelectionStep {
     # libraries built for .NET Standard or .NET Framework name. PowerShell's
     # default session, which [powershell]::Create() opens, also reads the
     # ConsoleHost library for Start-Transcript and Stop-Transcript and does not
-    # open without it. Console builds carry both. Profile builds stay minimal.
+    # open without it. System.ServiceModel.Primitives comes with PowerShell on a
+    # PC, and Az.Compute does not import without it; the other two are what it
+    # needs. Console builds carry all of these. Profile builds stay minimal.
     $added = @()
     if ($Startup -eq 'ConsoleHost') {
-        $added = @(@(Get-RuntimeLibraryNames) + 'Microsoft.PowerShell.ConsoleHost.dll' | Where-Object { $manifest -notcontains $_ })
+        $extra = 'Microsoft.PowerShell.ConsoleHost.dll', 'System.ServiceModel.Primitives.dll', 'System.Security.Cryptography.Xml.dll', 'Microsoft.Extensions.ObjectPool.dll'
+        $added = @(@(Get-RuntimeLibraryNames) + $extra | Where-Object { $manifest -notcontains $_ })
         $manifest += $added
+        # Shipped beside the scripts; its digest goes into the generated host.
+        if ($script:StartupScriptAssets) { throw 'The start-up scripts were packaged before the assemblies were selected.' }
+        $script:StoreLibraryNames = $manifest
     }
     Add-GeneratedAssemblyCandidates
 
@@ -7932,6 +7941,8 @@ function Get-StartupScriptAssets {
     if ($script:StockAppAssets) {
         foreach ($entry in $script:StockAppAssets.GetEnumerator()) { $byName.Add($entry.Key,$entry.Value) }
     }
+    # AndroidRuntime.psm1 tells modules which libraries the app has.
+    if ($script:StoreLibraryNames) { $byName.Add('RuntimeLibraries.txt',[Text.Encoding]::UTF8.GetBytes(($script:StoreLibraryNames -join "`n") + "`n")) }
     $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
     try {
         foreach ($entry in $byName.GetEnumerator()) {

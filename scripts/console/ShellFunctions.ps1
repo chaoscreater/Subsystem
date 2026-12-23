@@ -53,6 +53,16 @@ function global:Set-WorkspaceLocation {
 $cdAlias=Get-Item -LiteralPath Alias:cd -ErrorAction Ignore
 if ($cdAlias) { Set-Alias cd Set-WorkspaceLocation -Option $cdAlias.Options -Scope Global -Force }
 else { Set-Alias cd Set-WorkspaceLocation -Scope Global }
+# Android differs from a PC in ways modules notice. Each fix below runs once per
+# process. If one fails the tab still works; it says what will not, once, after
+# its first command.
+$noticeAfterCommand={
+    param([string]$Text)
+    if ($null -eq $global:ConsoleAfterCommand) { $global:ConsoleAfterCommand=[Collections.Generic.List[scriptblock]]::new() }
+    $notice=@{ Text=$Text }
+    $notice.Hook={ [void]$global:ConsoleAfterCommand.Remove($notice.Hook); $notice.Text }.GetNewClosure()
+    $global:ConsoleAfterCommand.Add($notice.Hook)
+}
 # Runspaces the console does not prepare itself (Start-ThreadJob, ForEach-Object
 # -Parallel) find PowerShell's own commands through manifests in $PSHOME/Modules,
 # which the APK cannot carry. BuiltInModules.psm1 writes them; once per process.
@@ -64,15 +74,22 @@ if ([OperatingSystem]::IsAndroid() -and [IO.File]::Exists($builtInModules) -and 
         Remove-Module BuiltInModules
         [AppContext]::SetData('Pwsh.BuiltInModules',$true)
     }
-    catch {
-        # The tab still works; say what will not, once, after its first command.
-        if ($null -eq $global:ConsoleAfterCommand) { $global:ConsoleAfterCommand=[Collections.Generic.List[scriptblock]]::new() }
-        $notice=@{ Text="Start-ThreadJob and ForEach-Object -Parallel may lack basic commands: $($_.Exception.Message)" }
-        $notice.Hook={ [void]$global:ConsoleAfterCommand.Remove($notice.Hook); $notice.Text }.GetNewClosure()
-        $global:ConsoleAfterCommand.Add($notice.Hook)
-    }
+    catch { & $noticeAfterCommand "Start-ThreadJob and ForEach-Object -Parallel may lack basic commands: $($_.Exception.Message)" }
 }
-Remove-Variable builtInModules
+# .NET on Android publishes no list of its libraries, which Microsoft Graph
+# needs, and refuses Ctrl+C handlers, which Exchange Online adds
+# (AndroidRuntime.psm1). Set before any module loads.
+$androidRuntime=[IO.Path]::Combine($PSScriptRoot,'AndroidRuntime.psm1')
+if ([OperatingSystem]::IsAndroid() -and [IO.File]::Exists($androidRuntime) -and ![AppContext]::GetData('Pwsh.CancelKeyPress')) {
+    try {
+        Import-Module $androidRuntime -ErrorAction Stop
+        [void](Set-RuntimeLibraryList -Path ([IO.Path]::Combine($PSScriptRoot,'RuntimeLibraries.txt')))
+        [AppContext]::SetData('Pwsh.CancelKeyPress',(Enable-ConsoleCancelEvent))
+        Remove-Module AndroidRuntime
+    }
+    catch { & $noticeAfterCommand "Microsoft Graph and Exchange Online may not work: $($_.Exception.Message)" }
+}
+Remove-Variable builtInModules,androidRuntime,noticeAfterCommand
 # A module that depends on PowerShellGet (ExchangeOnlineManagement does) brings
 # commands with the same names as the app's installer, and an imported function
 # comes before a script on PATH. PowerShellGet's Install-Module does not know
@@ -89,7 +106,7 @@ if ([OperatingSystem]::IsAndroid() -and $null -ne $global:PSDefaultParameterValu
         if (!$global:PSDefaultParameterValues.Contains($default.Key)) { $global:PSDefaultParameterValues[$default.Key]=$default.Value }
     }
 }
-Remove-Variable name,command,default,notice -ErrorAction Ignore
+Remove-Variable name,command,default -ErrorAction Ignore
 # Modules from Install-Module live in the user module folder under
 # XDG_DATA_HOME (docs/modules.md). Keep it on PSModulePath in every session so
 # Import-Module and command auto-loading find them after a restart.

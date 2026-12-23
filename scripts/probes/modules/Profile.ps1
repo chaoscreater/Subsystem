@@ -284,9 +284,10 @@ if ([IO.File]::Exists($stageMarker)) {
         Test-Refused { Connect-ExchangeOnline -AccessToken $madeUpToken -Organization 'subsystem-probe-c1a1.invalid' -ShowBanner:$false -ErrorAction Stop } "$tokenRefused|UnAuthorized"
     }
     # The sign-in a phone user needs. Runs beside the probe, because it waits
-    # for the code to be entered; only the code's prompt is checked, then the
-    # app is stopped. Console text would not show in the app, so it is told apart.
-    Test-AzStep 'Exchange device code sign-in shows its code' {
+    # for the code to be entered. The code's prompt is checked, and that the
+    # console's own Stop ends the wait. Console text would not show in the app,
+    # so it is told apart.
+    Test-AzStep 'Exchange device code sign-in shows its code and stops' {
         $console = [IO.StringWriter]::new()
         $original = [Console]::Out
         [Console]::SetOut([IO.TextWriter]::Synchronized($console))
@@ -305,10 +306,18 @@ if ([IO.File]::Exists($stageMarker)) {
             }
             $ended = ''
             if (-not $seen -and $pending.IsCompleted) { try { [void]$shell.EndInvoke($pending) } catch { $ended = Get-ProbeErrorText $_ } }
-            else { [void]$shell.BeginStop($null, $null) }
+            else {
+                $consoleSource = [Management.Automation.Language.Parser]::ParseFile((Join-Path $env:PWSH_APP_SCRIPTS 'ConsoleSession.psm1'), [ref]$null, [ref]$null)
+                . ([scriptblock]::Create($consoleSource.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Stop-ConsoleSubmission' }, $true).Extent.Text))
+                $watch.Restart()
+                Stop-ConsoleSubmission @{ Invocation = $shell; Result = $pending; Stop = $null }
+                $stopped = $pending.AsyncWaitHandle.WaitOne(30000)
+                $stopTime = $watch.Elapsed.TotalSeconds
+                if ($seen -and -not $stopped) { throw "the code showed in the $seen stream, but Stop did not end the wait within 30 s" }
+            }
             if (-not $seen) { throw "no code after $([int]$watch.Elapsed.TotalSeconds) s; $(($streams.GetEnumerator() | ForEach-Object { "$($_.Key) '$($_.Value)'" }) -join ', '), errors '$($shell.Streams.Error)', ended '$ended'" }
             if ($seen -eq 'console text') { throw 'the code is written to the process console, which the app does not show' }
-            "in the $seen stream"
+            "in the $seen stream; Stop took $($stopTime.ToString('N1')) s"
         }
         finally { [Console]::SetOut($original) }
     }
@@ -381,6 +390,27 @@ Test-Step 'Built-in manifests are not rewritten' {
     Remove-Module BuiltInModules
     if ($wrote) { throw 'written again' }
     '{0:N0} ms to check' -f $elapsed.TotalMilliseconds
+}
+Test-Step 'Modules can see which libraries the app has' {
+    $listed = @("$([AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES'))".Split([IO.Path]::PathSeparator, [StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
+    foreach ($library in 'System.Memory', 'System.Management.Automation', 'System.ServiceModel.Primitives') { if ($library -cnotin $listed) { throw "$library is not among the $($listed.Count) listed" } }
+    # Each listed library is one the app can load.
+    $absent = @(foreach ($library in $listed) { try { [void][Reflection.Assembly]::Load($library) } catch { $library } })
+    if ($absent) { throw "listed but not in the app: $($absent -join ', ')" }
+    "$($listed.Count) libraries"
+}
+Test-Step 'Console cancel handlers work' {
+    # Added and removed twice: .NET forgets its registration with the last one.
+    foreach ($round in 1, 2) {
+        $source = [Threading.CancellationTokenSource]::new()
+        $parameters = [Linq.Expressions.ParameterExpression[]]@([Linq.Expressions.Expression]::Parameter([object]), [Linq.Expressions.Expression]::Parameter([ConsoleCancelEventArgs]))
+        $handler = [Linq.Expressions.Expression]::Lambda([ConsoleCancelEventHandler], [Linq.Expressions.Expression]::Call([Linq.Expressions.Expression]::Constant($source), [Threading.CancellationTokenSource].GetMethod('Cancel', [type[]]@())), $parameters).Compile()
+        [Console]::add_CancelKeyPress($handler)
+        try { [AppContext]::GetData('Pwsh.CancelKeyPress').Invoke([Runtime.InteropServices.PosixSignalContext]::new([Runtime.InteropServices.PosixSignal]::SIGINT)) }
+        finally { [Console]::remove_CancelKeyPress($handler) }
+        if (-not $source.IsCancellationRequested) { throw "the handler was not called in round $round" }
+    }
+    'called twice'
 }
 Test-Step 'A plain new runspace has the basic commands' {
     $shell = [powershell]::Create()
