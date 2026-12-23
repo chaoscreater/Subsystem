@@ -117,9 +117,8 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
   and the management API client both run. Not tested: a real account. On a
   phone, sign in with `Connect-AzAccount -UseDeviceAuthentication`, which
   prints a code to enter in a browser on any device.
-- **Az may not remember a sign-in.** `Get-AzContextAutosaveSetting` fails
-  with "Operation is not supported on this platform", so expect to sign in
-  again in each new console session until this is looked into.
+- **Az remembers a sign-in** across console sessions and app restarts, through
+  the app rather than Az: see [Az sign-ins](#az-sign-ins).
 - Az asks for licence acceptance: without `-AcceptLicense`, `Install-Module`
   names each licence and installs nothing.
 - **New runspaces lack the shipped cmdlets.** Commands that open another
@@ -133,13 +132,68 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
   `-Scope AllUsers`, `Install-Script`, `Save-Module`, credentials and
   proxies.
 
+## Az sign-ins
+
+Az remembers a sign-in between console sessions and app restarts, as on a PC.
+Az's own saving does not work on Android: it goes through Microsoft's token
+cache library (MSAL extensions), which supports Windows, macOS and Linux only
+and throws `PlatformNotSupportedException` here, so Az falls back to keeping
+contexts and tokens in memory. `scripts/commands/Modules/AzContextAutosave.psm1`
+saves them instead, in the file format of Az's `Save-AzContext`:
+
+- **Saving.** After each command the console runs the session's
+  `$ConsoleAfterCommand` hooks (`modules/ConsoleSession.psm1`). The Az hook
+  writes Az's contexts and token cache to `no_backup/Azure/AzureRmContext.json`
+  in the app's data folder when they changed, and deletes the file once no
+  signed-in context is left (`Disconnect-AzAccount`, `Clear-AzContext`). It
+  calls Az's profile API rather than Az commands, so it adds no Az telemetry.
+  It runs only in sessions that have used Az.
+- **Loading.** The first Az command in a session loads the file with
+  `Import-AzContext` before the command runs, from a `PostCommandLookupAction`
+  (PowerShell runs it after auto-loading the command's module). The handler is
+  a compiled expression tree, so other commands cost one string comparison
+  until Az is used, and it removes itself then. A file that cannot be read is
+  deleted with a warning.
+- **When it is active.** The module loads at the start of each console session
+  once Az.Accounts is installed (`scripts/console/ShellFunctions.ps1`), and in
+  the session that installs Az.Accounts (`Install-Module`). Android only: on a
+  PC, Az saves sign-ins itself.
+- **Commands.** `Get-AzContextAutosaveSetting`, `Enable-AzContextAutosave` and
+  `Disable-AzContextAutosave` are the app's, with Az's names and parameters:
+  Az's own fail on Android, and its `Enable-AzContextAutosave` would make every
+  later sign-in in that console fail. Saving is on by default.
+  `Disable-AzContextAutosave` stops it and deletes the saved sign-in;
+  `-Scope Process` applies to the current console tab only.
+
+What is stored, and how it is protected:
+
+- The file holds sign-in tokens, including refresh tokens, which let Az get new
+  access tokens without a new sign-in. It is not encrypted by the app, as on
+  Linux, where Az and the Azure CLI keep plaintext token caches too. Protection
+  at rest (NIST SP 800-53 SC-28) comes from Android: the app sandbox (other
+  apps cannot read it), file mode 0600, and the device's file-based encryption.
+- It is in `no_backup`, which Android leaves out of cloud backups and device
+  transfers. The manifest allows backup (`allowBackup`), so the app's other
+  files are backed up; Az keeps no secrets in them.
+- Debuggable builds, which include every build signed with a key other than the
+  author's, let a computer with USB debugging access to the unlocked phone read
+  the app's files with `adb shell run-as`, this one included.
+- Service principal secrets are not saved (Az keeps them in a separate key
+  store, which stays in memory here). After a restart a service principal's
+  context comes back, but it needs `Connect-AzAccount` again once its access
+  token expires.
+- Not covered: custom environments added with `Add-AzEnvironment` are kept only
+  while a signed-in context is saved with them.
+
 ## Testing
 
 - `tools/Test-ModuleGallery.ps1`: on a PC, by bare name through `PATH`, into a
   temporary folder. Offline cases (version ordering, ranges, the archive
   guard) and online ones against the real gallery (search, install, import,
   dependencies, update, the uninstall guard, a tampered digest, `-WhatIf`,
-  Az.Resources with Az.Accounts). `-Offline` skips the network.
+  Az.Resources with Az.Accounts, and Az sign-in saving across three separate
+  PowerShell processes with Az in memory-only mode, as on Android).
+  `-Offline` skips the network.
 - `scripts/probes/modules/Profile.ps1`, run by `tools/Invoke-ModuleProbe.ps1`
   as the profile of a debuggable ConsoleHost build: resolves the commands from
   `PWSH_APP_SCRIPTS`, installs and imports a script module and a binary module
@@ -147,9 +201,15 @@ Observed on the x86-64 emulator (API 36) with the device probe below, 2026-12-23
   folder), reports what `Start-ThreadJob` does, installs Az.Accounts and
   checks that it uses the app's ApplicationInsights, loads its libraries one
   by one (listing any names they need that the app lacks), imports it, runs
-  `Get-AzEnvironment` and `Get-AzContext`, and makes the two refused sign-in
-  attempts above, then uninstalls. Reported (INFO) lines describe host limits
-  and do not fail the probe. Exceptions from every thread go to
+  `Get-AzEnvironment` and `Get-AzContext`, makes the two refused sign-in
+  attempts above, uninstalls the script module, and signs in a made-up account
+  by importing a context and token cache. The runner then waits for the
+  console to save the sign-in, restarts the app, and the probe's second stage
+  checks that the account and token cache came back, that the file is private
+  and in `no_backup`, how long the after-command check takes, and that
+  `Enable-`, `Disable-AzContextAutosave` and `Clear-AzContext` behave as
+  described above. Reported (INFO) lines describe host limits and do not fail
+  the probe. Exceptions from every thread go to
   `module-probe-exceptions.log`, which survives the app dying.
 - `.github/workflows/test-modules.yml` runs both: the first on Linux, the
   second on an x86-64 Android emulator.

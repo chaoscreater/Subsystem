@@ -209,7 +209,7 @@ try {
                 $file = Join-Path $signIn 'AzureRmContext.json'
                 [pscustomobject]@{
                     Before = $before; Provider = $provider.GetType().Name; Problems = $problems -join ' | '
-                    Saved = [IO.File]::Exists($file); FileMode = if ([IO.File]::Exists($file)) { "$([IO.File]::GetUnixFileMode($file))" }
+                    Saved = [IO.File]::Exists($file); FileMode = if ([IO.File]::Exists($file)) { [Convert]::ToString([int][IO.File]::GetUnixFileMode($file), 8) }
                     Milliseconds = [int]$elapsed.TotalMilliseconds
                 }
             }
@@ -217,7 +217,7 @@ try {
             Assert-Case 'sign-in saving: Az keeps tokens in memory' $first.Provider 'InMemoryTokenCacheProvider'
             Assert-Case 'sign-in saving: saved without problems' $first.Problems ''
             Assert-Case 'sign-in saving: file written' $first.Saved $true
-            Assert-Case 'sign-in saving: file private' $first.FileMode 'UserRead, UserWrite'
+            Assert-Case 'sign-in saving: file private (mode 600)' $first.FileMode '600'
             Write-Host "  Saving the Az sign-in took $($first.Milliseconds) ms."
             $second = Invoke-AzSession {
                 Import-Module $keeper -ArgumentList $signIn
@@ -256,7 +256,7 @@ try {
                 }
             }
             Assert-Case 'a damaged saved sign-in is deleted' $third.Deleted $true
-            Assert-Case 'a damaged saved sign-in gives a warning' ($third.Warning -like '*could not be loaded*') $true
+            Assert-Case 'a damaged saved sign-in gives a warning' ($third.Warning -like '*could not be read*') $true
             Assert-Case 'a damaged saved sign-in leaves no context' $third.Context ''
             Assert-Case 'Disable-AzContextAutosave' "$($third.Off) $($third.OffFile)" 'Process True'
             Assert-Case 'Enable-AzContextAutosave' "$($third.On) $($third.OnFile)" 'CurrentUser False'

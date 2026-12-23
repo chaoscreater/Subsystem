@@ -84,12 +84,15 @@ function Restore-AzSignIn {
     if ((Get-AutosaveMode) -ne 'CurrentUser' -or -not [IO.File]::Exists($script:ContextFile)) { return }
     try {
         $null = Import-AzContext -Path $script:ContextFile -ErrorAction Stop -WarningAction SilentlyContinue
+        # Az skips a file it cannot parse without an error; a saved file always
+        # holds a signed-in context.
+        if (-not @(Get-AzContext -ListAvailable -ErrorAction Stop | Where-Object { $_.Account }).Count) { throw 'no signed-in context in it' }
         $script:SavedDigest = Get-FileDigest $script:ContextFile
     }
     catch {
         # Shown by Save-AzSignIn after the command: a warning written during
         # a command lookup has no pipeline to go to.
-        $script:Notice = "The saved Azure sign-in could not be loaded and was deleted ($($_.Exception.Message)). Sign in again with Connect-AzAccount."
+        $script:Notice = "The saved Azure sign-in could not be read ($($_.Exception.Message)) and was deleted. Sign in again with Connect-AzAccount."
         Remove-SavedSignIn
     }
 }
